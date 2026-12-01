@@ -152,7 +152,7 @@ private fun rememberAnimatedClock(speedMultiplier: Float): State<Float> {
 
 // --- 1. SPACE BACKGROUND (3D starfield + twinkling + occasional meteor) ---
 
-private const val STAR_COUNT = 360
+private const val STAR_COUNT = 240
 
 private class StarField {
     val x = FloatArray(STAR_COUNT)

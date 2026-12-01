@@ -809,7 +809,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
     }
     val headerSummary = remember(filteredApps) { computeStorageSummary(filteredApps) }
     val headerStatsLabel = remember(headerSummary) { formatStatsCapsule(headerSummary) }
-    val selectedApps = inventory.apps.filter { it.key in selectedKeys }
+    val selectedApps = remember(inventory.apps, selectedKeys.size) { inventory.apps.filter { it.key in selectedKeys } }
 
     val copyPackages: (List<ManagedApp>) -> Unit = { list ->
         val text = list.joinToString("\n") { it.packageName }
@@ -1117,7 +1117,9 @@ private fun AppManagerScreen(resumeRevision: Int) {
                         if (!selectionMode) selectedKeys.clear()
                     }
 
-                    val flaggedCount = vtReports.values.count { it.status == VtStatus.MALICIOUS || it.status == VtStatus.SUSPICIOUS }
+                    val flaggedCount = remember(vtReports) {
+                        vtReports.values.count { it.status == VtStatus.MALICIOUS || it.status == VtStatus.SUSPICIOUS }
+                    }
                     CompactFilterChip(
                         icon = "◈",
                         label = if (flaggedCount > 0) "Security · $flaggedCount" else "Security",
@@ -2350,9 +2352,10 @@ internal fun AppIconShell(
             .padding(3.dp),
         contentAlignment = Alignment.Center,
     ) {
-        if (icon != null) {
+        val imageBitmap = remember(icon) { icon?.asImageBitmap() }
+        if (imageBitmap != null) {
             Image(
-                bitmap = icon.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = "$label icon",
                 modifier = Modifier.fillMaxSize().clip(CircleShape),
             )
