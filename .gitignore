@@ -1,0 +1,9 @@
+.gradle/
+.kotlin/
+.idea/
+local.properties
+**/build/
+*.apk
+backup/
+Complete_App_Source_Code.txt
+PocketAppManager_Compact.txt
