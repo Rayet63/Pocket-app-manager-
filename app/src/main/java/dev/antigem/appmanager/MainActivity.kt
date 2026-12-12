@@ -125,8 +125,7 @@ internal enum class AppTheme(
     val lightPage: Color,
     val darkPage: Color,
 ) {
-    AMOLED("Black", Color(0xFF00AFAE), Color(0xFF66DCC4), Color(0xFF1E5AA8), Color(0xFF14161A), Color(0xFF14161A)),
-    MORPHE("Morphe Blue", Color(0xFF1E5AA8), Color(0xFF7CB4FF), Color(0xFF00AFAE), Color(0xFFE3ECF8), Color(0xFF0D1420)),
+    AMOLED("Black", Color(0xFF565E68), Color(0xFFC8CED8), Color(0xFF8E929C), Color(0xFF14161A), Color(0xFF14161A)),
     MINT("Mint", Color(0xFF146A4D), Color(0xFF82D7C0), Color(0xFF2EA88B), Color(0xFFDAEDE8), Color(0xFF101A17)),
     OCEAN("Ocean", Color(0xFF315FA8), Color(0xFF91B9FF), Color(0xFF00B8D4), Color(0xFFDFEAF8), Color(0xFF111722)),
     VIOLET("Violet", Color(0xFF7047A3), Color(0xFFC2A0F2), Color(0xFF8E24AA), Color(0xFFECE4F7), Color(0xFF191420)),
@@ -154,7 +153,7 @@ private val ACCENT_PRESETS = listOf(
 private var cachedCornerRadius = -1
 private var cachedCornerShape = ComposeRoundedCornerShape(24.dp)
 
-private fun AppRoundedCornerShape(@Suppress("UNUSED_PARAMETER") defaultRadius: Dp): RoundedCornerShape {
+internal fun AppRoundedCornerShape(@Suppress("UNUSED_PARAMETER") defaultRadius: Dp): RoundedCornerShape {
     val r = AppSettings.infoCornerRadius.intValue.coerceIn(0, 45)
     if (r != cachedCornerRadius) {
         cachedCornerRadius = r
@@ -225,7 +224,7 @@ internal fun Modifier.jellyBounce(
 }
 
 private val IsAmoled: Boolean get() = AppSettings.theme.value == AppTheme.AMOLED
-internal val IsDarkAppearance: Boolean get() = AppSettings.darkMode.value || IsAmoled
+internal val IsDarkAppearance: Boolean get() = true
 private val UsePureBlack: Boolean get() = AppSettings.darkMode.value && AppSettings.pureBlack.value
 internal val Ink: Color get() = if (IsDarkAppearance) Color(0xFFE7F0EC) else Color(0xFF18312C)
 internal val Muted: Color get() = if (IsDarkAppearance) Color(0xFF9AAFA7) else Color(0xFF657B75)
@@ -301,6 +300,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val reportFile = File(filesDir, "last-startup-crash.txt")
+        if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf("android.permission.ACCESS_LOCAL_NETWORK"), 37)
+        }
         val basicRenderer = intent.getBooleanExtra(EXTRA_BASIC_RENDERER, false)
         val currentVersion = runCatching {
             if (Build.VERSION.SDK_INT >= 28) packageManager.getPackageInfo(packageName, 0).longVersionCode
@@ -323,7 +325,7 @@ class MainActivity : ComponentActivity() {
         if (reportFile.exists()) reportFile.delete()
         File(cacheDir, "shared-apks").deleteRecursively()
         val preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        AppSettings.darkMode.value = preferences.getBoolean("dark_mode", true)
+        AppSettings.darkMode.value = true
         if (!preferences.getBoolean("amoled_black_default_applied", false)) {
             AppSettings.darkMode.value = true
             preferences.edit().putBoolean("dark_mode", true).putBoolean("amoled_black_default_applied", true).apply()
@@ -934,24 +936,29 @@ private fun AppManagerScreen(resumeRevision: Int) {
         val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
         runCatching { context.startActivity(Intent.createChooser(intent, "Share app details")) }
     }
+    // Package actions run while a details sheet or cache dialog is open; a snackbar would be hidden
+    // behind that window, so results are shown as a toast, which always renders on top.
+    fun actionFeedback(message: String) {
+        android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
+    }
     val runPrivilegedAction: (PrivilegedAction, List<ManagedApp>) -> Unit = { action, targets ->
         val backend = prefs.getString("privileged_backend", "adb") ?: "adb"
         val actionKey = if (action == PrivilegedAction.CACHE_ALL) "cache" else action.name.lowercase()
         val isEnabled = prefs.getBoolean("${backend}_action_$actionKey", false)
         if (targets.isEmpty()) {
-            scope.launch { snackbars.showSnackbar("There are no apps available for this action") }
+            actionFeedback("There are no apps available for this action")
         } else if (!isEnabled || (backend == "shizuku" && !hasShizukuPermission())) {
-            scope.launch { snackbars.showSnackbar("Enable $backend access for this action in Settings at the bottom of the panel.") }
+            actionFeedback("Enable $backend access for this action in Settings at the bottom of the panel.")
             settingsOpen = true
         } else if (privilegedActionBusy) {
-            scope.launch { snackbars.showSnackbar("Another package action is already running") }
+            actionFeedback("Another package action is already running")
         } else {
             scope.launch {
                 privilegedActionBusy = true
                 try {
                     val scopedTargets = targets.distinctBy { it.key }.filter { it.isPersonal }
                     if (scopedTargets.isEmpty()) {
-                        snackbars.showSnackbar("Package actions in this prototype are limited to the app's personal profile")
+                        actionFeedback("Package actions are limited to the app's personal profile")
                         return@launch
                     }
                     val userId = (android.os.Process.myUid() / 100000).toString()
@@ -1005,7 +1012,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
                             detailsApp = detailsApp?.let { open -> updatedInventory.apps.firstOrNull { it.key == open.key } }
                         }
                         if (successes == output.size) {
-                            snackbars.showSnackbar(when (action) {
+                            actionFeedback(when (action) {
                                 PrivilegedAction.CACHE -> "App cache cleared"
                                 PrivilegedAction.CACHE_ALL -> "Android cache cleanup completed"
                                 PrivilegedAction.STORAGE -> "App storage cleared"
@@ -1013,10 +1020,10 @@ private fun AppManagerScreen(resumeRevision: Int) {
                             })
                         } else {
                             val failed = output.firstOrNull { it.exitCode != 0 }?.output?.lineSequence()?.firstOrNull().orEmpty()
-                            snackbars.showSnackbar("Android completed $successes/${output.size}; ${failed.ifBlank { "some operations failed" }}")
+                            actionFeedback("Android completed $successes/${output.size}; ${failed.ifBlank { "some operations failed" }}")
                         }
                     }.onFailure { error ->
-                        snackbars.showSnackbar(error.message ?: "$backend could not complete the request")
+                        actionFeedback(error.message ?: "$backend could not complete the request")
                     }
                 } finally {
                     privilegedActionBusy = false
@@ -1081,6 +1088,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
                 onClearAppCache = { runPrivilegedAction(PrivilegedAction.CACHE, listOf(it)) },
                 onClearAppStorage = { confirmPrivilegedAction = it to PrivilegedAction.STORAGE },
                 onUninstallApp = { confirmPrivilegedAction = it to PrivilegedAction.UNINSTALL },
+                onAppInfoApp = { openAppInfo(context, it, snackbars, scope) },
             )
         } else if (vtScannerOpen) {
             VtSecurityScreen(
@@ -1589,14 +1597,6 @@ private fun AppManagerScreen(resumeRevision: Int) {
             onRefresh = { refreshKey++ },
             onExportCsv = { csvLauncher.launch("pocket-app-inventory.csv") },
             onExportJson = { jsonLauncher.launch("pocket-app-inventory.json") },
-            onExportNameList = {
-                val lines = formatAppListLines(filteredApps, manualSources)
-                val clipboard = context.getSystemService(ClipboardManager::class.java)
-                clipboard.setPrimaryClip(ClipData.newPlainText("App list", lines))
-                val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, lines)
-                runCatching { context.startActivity(Intent.createChooser(intent, "Share app list (${filteredApps.size})")) }
-                scope.launch { snackbars.showSnackbar("Copied ${filteredApps.size} apps to clipboard") }
-            },
             onRequestUsageAccess = { usagePermissionLauncher.launch(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) },
             onOpenVtScanner = { vtScannerOpen = true },
             onVirusTotalConfigChanged = { VtScheduler.sync(context) },
@@ -1664,7 +1664,6 @@ private fun SettingsDialog(
     onRefresh: () -> Unit,
     onExportCsv: () -> Unit,
     onExportJson: () -> Unit,
-    onExportNameList: () -> Unit,
     onRequestUsageAccess: () -> Unit,
     onOpenVtScanner: () -> Unit,
     onVirusTotalConfigChanged: () -> Unit,
@@ -1677,6 +1676,7 @@ private fun SettingsDialog(
     var bgMenu by remember { mutableStateOf(false) }
     var savePresetOpen by remember { mutableStateOf(false) }
     var aboutOpen by remember { mutableStateOf(false) }
+    var whatsNewOpen by remember { mutableStateOf(false) }
     var presetName by remember { mutableStateOf("") }
     var liquidTuningExpanded by remember { mutableStateOf(false) }
     val preferences = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -1687,12 +1687,14 @@ private fun SettingsDialog(
     val adbUiState by WirelessAdb.uiState.collectAsState()
     val adbPaired = adbUiState.pairingSaved
     val adbPairing = adbUiState.isBusy
+    val adbTesting = adbUiState.phase == WirelessAdb.Phase.CONNECTING
     val adbStatusColor = when (adbUiState.phase) {
         WirelessAdb.Phase.CONNECTED_READY -> Green
         WirelessAdb.Phase.PAIRING_FAILED, WirelessAdb.Phase.CONNECTION_FAILED -> Color(0xFFE45C62)
         else -> Ink
     }
     LaunchedEffect(resumeRevision) { WirelessAdb.refreshUiState(context) }
+    LaunchedEffect(wirelessAdbOpen) { if (wirelessAdbOpen) WirelessAdb.refreshUiState(context) }
     LaunchedEffect(adbUiState.phase) {
         if (adbUiState.phase == WirelessAdb.Phase.CONNECTED_READY ||
             adbUiState.phase == WirelessAdb.Phase.PAIRING_FAILED ||
@@ -1795,11 +1797,6 @@ private fun SettingsDialog(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                SettingsSwitchRow("Dark mode", "Use a darker background and surfaces", AppSettings.darkMode.value) {
-                    AppSettings.darkMode.value = it
-                    if (!it && AppSettings.theme.value == AppTheme.AMOLED) AppSettings.theme.value = AppTheme.MORPHE
-                    onSettingChanged()
-                }
                 if (IsDarkAppearance) {
                     Spacer(Modifier.height(8.dp))
                     SettingsSwitchRow("AMOLED black", "Force true #000000 black on dark themes (OLED battery saving)", AppSettings.pureBlack.value) {
@@ -1811,7 +1808,7 @@ private fun SettingsDialog(
                 Box {
                     GlassSurface(sky, Modifier.fillMaxWidth().height(48.dp).jellyBounce(onClick = { themeMenu = true }), AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp)) {
                         Row(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(14.dp).background(if (IsDarkAppearance) AppSettings.theme.value.darkAccent else AppSettings.theme.value.lightAccent, CircleShape))
+                            Box(Modifier.size(14.dp).background(if (AppSettings.theme.value == AppTheme.AMOLED) Color.Black else if (IsDarkAppearance) AppSettings.theme.value.darkAccent else AppSettings.theme.value.lightAccent, CircleShape))
                             Spacer(Modifier.width(8.dp))
                             Text("Color theme · ${AppSettings.theme.value.label}", modifier = Modifier.weight(1f), color = Ink)
                             Text("▾", color = Muted)
@@ -1822,12 +1819,9 @@ private fun SettingsDialog(
                             GlassDropdownItem(
                                 label = theme.label,
                                 selected = AppSettings.theme.value == theme,
-                                leadingDot = if (IsDarkAppearance) theme.darkAccent else theme.lightAccent,
+                                leadingDot = if (theme == AppTheme.AMOLED) Color.Black else if (IsDarkAppearance) theme.darkAccent else theme.lightAccent,
                             ) {
-                                val previousTheme = AppSettings.theme.value
                                 AppSettings.theme.value = theme
-                                if (theme == AppTheme.AMOLED) AppSettings.darkMode.value = true
-                                else if (previousTheme == AppTheme.AMOLED) AppSettings.darkMode.value = false
                                 onSettingChanged()
                                 themeMenu = false
                             }
@@ -2178,7 +2172,7 @@ private fun SettingsDialog(
                             Text(
                                 when {
                                     adbUiState.phase == WirelessAdb.Phase.CONNECTED_READY -> "Connected · ADB session verified"
-                                    adbPaired -> "Paired · connection available to test"
+                                    adbPaired -> WirelessAdb.lastVerifiedLabel(context)?.let { "Paired · last verified $it" } ?: "Paired · connection available to test"
                                     else -> "Set up direct ADB access"
                                 },
                                 color = Muted,
@@ -2245,7 +2239,7 @@ private fun SettingsDialog(
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Text(adbUiState.message, Modifier.weight(1f), color = adbStatusColor, fontSize = 11.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
                                     GlassButtonCapsule(
-                                        label = "Test connection",
+                                        label = if (adbTesting) "Scanning…" else "Test connection",
                                         sky = sky,
                                         enabled = adbPaired && !adbPairing,
                                         onClick = { WirelessAdb.startConnectionTest(context) },
@@ -2331,7 +2325,12 @@ private fun SettingsDialog(
                             Text("About", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
                             Text("×", Modifier.clickable { aboutOpen = false }.padding(5.dp), color = Muted, fontSize = 22.sp)
                         }
-                        DetailLine("App name", "Pocket App Manager")
+                        DetailLine("App name", remember(context) {
+                            runCatching {
+                                val info = context.packageManager.getApplicationInfo(context.packageName, 0)
+                                context.packageManager.getApplicationLabel(info).toString()
+                            }.getOrDefault("Pocket App Manager")
+                        })
                         DetailLine("Version", remember {
                             context.packageManager.getPackageInfo(context.packageName, 0).let { info ->
                                 val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
@@ -2351,32 +2350,50 @@ private fun SettingsDialog(
                                     }
                                 },
                                 color = Green,
-                                fontSize = 11.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Visible,
                             )
                         }
                         Spacer(Modifier.height(4.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = onExportCsv,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            ) {
-                                Text("⇧ CSV", fontSize = 11.sp, maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = onExportJson,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            ) {
-                                Text("⇧ JSON", fontSize = 11.sp, maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = onExportNameList,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            ) {
-                                Text("⇧ List", fontSize = 11.sp, maxLines = 1)
+                            AboutActionCapsule("⇧ CSV", sky, Modifier.weight(1f), onClick = onExportCsv)
+                            AboutActionCapsule("⇧ JSON", sky, Modifier.weight(1f), onClick = onExportJson)
+                            AboutActionCapsule(
+                                "New",
+                                sky,
+                                Modifier.weight(1f),
+                                icon = { SparkleGlyph(Green, Modifier.size(14.dp)) },
+                            ) { whatsNewOpen = true }
+                        }
+                    }
+                }
+            }
+        }
+        if (whatsNewOpen) {
+            Dialog(onDismissRequest = { whatsNewOpen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+                ApplyDialogDim()
+                GlassSurface(sky, Modifier.fillMaxWidth(0.88f).heightIn(max = 560.dp), AppRoundedCornerShape(24.dp), surfaceColor = ModalBackground) {
+                    Column(
+                        Modifier.padding(18.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            SparkleGlyph(Green, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("What's new in 2.2.8", color = Ink, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                            Text("×", Modifier.clickable { whatsNewOpen = false }.padding(5.dp), color = Muted, fontSize = 22.sp)
+                        }
+                        listOf(
+                            "Refined stability and smoother everyday use.",
+                            "A leaner install that takes less space.",
+                            "A pure-black space background with finer stars.",
+                            "Faster, more dependable wireless ADB reconnection.",
+                        ).forEach { note ->
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                                Text("•", color = Green, fontSize = 12.sp, modifier = Modifier.padding(end = 7.dp))
+                                Text(note, color = Ink, fontSize = 12.sp, lineHeight = 17.sp)
                             }
                         }
                     }
@@ -3210,38 +3227,35 @@ private fun AppDetailsDialog(
                                     Text(usageSubtitle, color = Muted, fontSize = 11.sp)
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
-                                    GlassSurface(
-                                        sky,
-                                        Modifier.width(104.dp).height(36.dp).jellyBounce(onClick = { usageMenu = !usageMenu }),
-                                        AppRoundedCornerShape(18.dp),
-                                        surfaceColor = ModalInsetFill,
-                                    ) {
-                                        Box(Modifier.fillMaxSize().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Text(
-                                                    when (usageChoice) {
-                                                        UsageDisplay.LAST_24_HOURS -> "24 hours"
-                                                        UsageDisplay.LAST_7_DAYS -> "7 days"
-                                                        UsageDisplay.TOTAL -> "Total"
-                                                        UsageDisplay.OFF -> "Off"
-                                                    },
-                                                    color = Green,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                )
-                                                Text("  ▾", color = Green, fontSize = 11.sp)
+                                    Box {
+                                        GlassSurface(
+                                            sky,
+                                            Modifier.width(104.dp).height(36.dp).jellyBounce(onClick = { usageMenu = !usageMenu }),
+                                            AppRoundedCornerShape(18.dp),
+                                            surfaceColor = ModalInsetFill,
+                                        ) {
+                                            Box(Modifier.fillMaxSize().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        when (usageChoice) {
+                                                            UsageDisplay.LAST_24_HOURS -> "24 hours"
+                                                            UsageDisplay.LAST_7_DAYS -> "7 days"
+                                                            UsageDisplay.TOTAL -> "Total"
+                                                            UsageDisplay.OFF -> "Off"
+                                                        },
+                                                        color = Green,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    )
+                                                    Text("  ▾", color = Green, fontSize = 11.sp)
+                                                }
                                             }
                                         }
-                                    }
-                                    if (usageMenu) {
-                                        Spacer(Modifier.height(5.dp))
-                                        GlassSurface(sky, Modifier.width(150.dp), AppRoundedCornerShape(14.dp), surfaceColor = ModalInsetFill) {
-                                            Column(Modifier.padding(vertical = 4.dp)) {
-                                                UsageDisplay.entries.filter { it != UsageDisplay.OFF }.forEach { mode ->
-                                                    GlassDropdownItem(mode.title, usageChoice == mode) {
-                                                        usageChoice = mode
-                                                        usageMenu = false
-                                                    }
+                                        GlassDropdownMenu(expanded = usageMenu, onDismissRequest = { usageMenu = false }) {
+                                            UsageDisplay.entries.filter { it != UsageDisplay.OFF }.forEach { mode ->
+                                                GlassDropdownItem(mode.title, usageChoice == mode) {
+                                                    usageChoice = mode
+                                                    usageMenu = false
                                                 }
                                             }
                                         }
@@ -3549,6 +3563,41 @@ internal fun GlassButtonCapsule(
     ) {
         Box(Modifier.fillMaxHeight().align(Alignment.Center).padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
             Text(label, color = if (enabled) textColor else Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/** Glass capsule used by the About actions, matching the app’s regular buttons. */
+@Composable
+private fun AboutActionCapsule(
+    label: String,
+    sky: Unit,
+    modifier: Modifier = Modifier,
+    icon: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    GlassSurface(
+        sky,
+        modifier.height(40.dp).jellyBounce(scaleDown = 0.96f, onClick = onClick),
+        AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp),
+    ) {
+        Row(
+            Modifier.fillMaxSize().padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) {
+                icon()
+                Spacer(Modifier.width(5.dp))
+            }
+            Text(
+                label,
+                color = Ink,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

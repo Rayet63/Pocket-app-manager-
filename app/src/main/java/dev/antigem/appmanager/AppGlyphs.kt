@@ -197,6 +197,32 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawTaperedArrow(
 }
 
 /**
+ * Small four-point sparkle for the About “New” capsule. Drawn in the same flat accent style
+ * as the other glyphs so it follows the active theme colour.
+ */
+@Composable
+internal fun SparkleGlyph(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val unit = size.minDimension
+        fun star(cx: Float, cy: Float, outer: Float, inner: Float) {
+            val path = Path()
+            repeat(8) { index ->
+                val angle = (-90.0 + index * 45.0) * PI / 180.0
+                val radius = if (index % 2 == 0) outer else inner
+                val x = cx + cos(angle).toFloat() * radius
+                val y = cy + sin(angle).toFloat() * radius
+                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            path.close()
+            drawPath(path, color)
+        }
+        star(unit * 0.40f, unit * 0.42f, unit * 0.34f, unit * 0.11f)
+        star(unit * 0.78f, unit * 0.24f, unit * 0.15f, unit * 0.05f)
+        star(unit * 0.79f, unit * 0.72f, unit * 0.10f, unit * 0.035f)
+    }
+}
+
+/**
  * Tappable settings emblem. Each tap adds angular velocity; friction settles to a slow idle turn.
  * A short stack of faint, offset copies gives a restrained speed trail without blurring the shape.
  */

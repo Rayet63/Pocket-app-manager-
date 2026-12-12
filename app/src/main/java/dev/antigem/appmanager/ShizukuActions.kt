@@ -18,7 +18,7 @@ import kotlin.coroutines.resumeWithException
 internal enum class PrivilegedAction { CACHE, CACHE_ALL, STORAGE, UNINSTALL }
 internal data class ShellCommandResult(val exitCode: Int, val output: String)
 
-private const val SHIZUKU_SERVICE_DESCRIPTOR = "dev.antigem.appmanager.prototype.ShellService"
+private const val SHIZUKU_SERVICE_DESCRIPTOR = "dev.antigem.appmanager.ShellService"
 private const val SHIZUKU_EXEC_TRANSACTION = IBinder.FIRST_CALL_TRANSACTION
 
 internal fun hasShizukuPermission(): Boolean = runCatching {

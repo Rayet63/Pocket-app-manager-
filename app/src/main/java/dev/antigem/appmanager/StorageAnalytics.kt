@@ -178,13 +178,68 @@ internal fun parseAndNormalizeSourceUrl(raw: String): ParsedSourceUrl? {
     )
 }
 
-private fun isMotorolaSystemApp(app: ManagedApp): Boolean {
-    if (!app.isSystem) return false
-    val pkg = app.packageName.lowercase()
-    return pkg.startsWith("com.motorola.") ||
-        pkg.startsWith("com.lenovo.") ||
-        (Build.MANUFACTURER.equals("motorola", ignoreCase = true) && pkg.contains("motorola"))
+/**
+ * The phone's own maker, detected from Android's manufacturer/brand strings at runtime.
+ * Only that brand's preinstalled (system) apps get a brand section: on a Samsung phone the
+ * Source filter gains "Samsung", on a Motorola it gains "Motorola", and so on.
+ */
+private data class DeviceBrand(
+    val key: String,
+    val label: String,
+    val manufacturers: Set<String>,
+    val prefixes: List<String>,
+    val tokens: List<String> = emptyList(),
+    val manufacturerOnly: Boolean = false,
+)
+
+private val DEVICE_BRANDS = listOf(
+    DeviceBrand("samsung", "Samsung", setOf("samsung"), listOf("com.samsung.", "com.sec."), listOf("samsung")),
+    DeviceBrand("xiaomi", "Xiaomi", setOf("xiaomi"), listOf("com.miui.", "com.xiaomi."), listOf("miui", "xiaomi")),
+    DeviceBrand("oppo", "Oppo", setOf("oppo"), listOf("com.coloros.", "com.oppo.", "com.oplus."), listOf("oppo", "coloros", "oplus")),
+    DeviceBrand("oneplus", "OnePlus", setOf("oneplus"), listOf("com.oneplus.", "com.oplus."), listOf("oneplus")),
+    DeviceBrand("vivo", "Vivo", setOf("vivo", "iqoo"), listOf("com.vivo.", "com.iqoo."), listOf("vivo", "iqoo")),
+    DeviceBrand("realme", "Realme", setOf("realme"), listOf("com.realme."), listOf("realme")),
+    DeviceBrand("motorola", "Motorola", setOf("motorola"), listOf("com.motorola.", "com.lenovo."), listOf("motorola")),
+    DeviceBrand("lenovo", "Lenovo", setOf("lenovo"), listOf("com.lenovo."), listOf("lenovo")),
+    // Google system apps ship on every phone, so Google only counts on Google hardware (Pixel).
+    DeviceBrand("google", "Google", setOf("google"), listOf("com.google.android."), listOf("google"), manufacturerOnly = true),
+    DeviceBrand("huawei", "Huawei", setOf("huawei"), listOf("com.huawei."), listOf("huawei")),
+    DeviceBrand("honor", "Honor", setOf("honor", "hihonor"), listOf("com.hihonor.", "com.honor."), listOf("honor", "hihonor")),
+    DeviceBrand("asus", "Asus", setOf("asus"), listOf("com.asus."), listOf("asus")),
+    DeviceBrand("sony", "Sony", setOf("sony"), listOf("com.sonyericsson.", "com.sonymobile."), listOf("sony")),
+    DeviceBrand("zte", "ZTE", setOf("zte"), listOf("com.zte."), listOf("zte")),
+    DeviceBrand("meizu", "Meizu", setOf("meizu"), listOf("com.meizu.", "com.flyme."), listOf("meizu", "flyme")),
+    DeviceBrand("nokia", "Nokia", setOf("nokia", "hmd"), listOf("com.hmdglobal", "com.hmd."), listOf("hmd", "nokia")),
+    DeviceBrand("nothing", "Nothing", setOf("nothing"), listOf("com.nothing."), listOf("nothing")),
+    DeviceBrand("transsion", "Transsion", setOf("transsion", "tecno", "infinix", "itel"), listOf("com.transsion.", "com.tecno.", "com.infinix."), listOf("transsion", "tecno", "infinix")),
+    DeviceBrand("lg", "LG", setOf("lg", "lge", "l&g"), listOf("com.lge."), listOf("lge")),
+)
+
+private fun detectedDeviceBrand(): DeviceBrand? {
+    val manufacturer = Build.MANUFACTURER?.lowercase().orEmpty()
+    val brand = Build.BRAND?.lowercase().orEmpty()
+    return DEVICE_BRANDS.firstOrNull { manufacturer in it.manufacturers || brand in it.manufacturers }
+        ?: DEVICE_BRANDS.firstOrNull { manufacturer.contains(it.key) || brand.contains(it.key) }
 }
+
+private fun brandMatches(brand: DeviceBrand, pkg: String): Boolean =
+    brand.prefixes.any { pkg.startsWith(it) } || brand.tokens.any { pkg.contains(it) }
+
+/**
+ * The detected device brand for a preinstalled app, or null. When the manufacturer is known,
+ * only that brand matches. When it isn't (custom ROMs, odd strings), fall back to the app's
+ * own brand prefix so those apps still group instead of landing in Play Store.
+ */
+private fun deviceBrandFor(app: ManagedApp): DeviceBrand? {
+    if (!app.isSystem) return null
+    val pkg = app.packageName.lowercase()
+    detectedDeviceBrand()?.let { detected ->
+        return if (brandMatches(detected, pkg)) detected else null
+    }
+    return DEVICE_BRANDS.firstOrNull { !it.manufacturerOnly && brandMatches(it, pkg) }
+}
+
+private fun isDeviceBrandSystemApp(app: ManagedApp): Boolean = deviceBrandFor(app) != null
 
 internal fun buildPersonalInstallerMap(apps: List<ManagedApp>): Map<String, String> =
     apps.asSequence()
@@ -199,7 +254,7 @@ internal fun buildLearnedInstallerSources(
     if (manualSources.isEmpty()) return emptyMap()
     val learned = LinkedHashMap<String, SourceOption>()
     apps.forEach { app ->
-        if (app.isSystem || isMotorolaSystemApp(app)) return@forEach
+        if (app.isSystem || isDeviceBrandSystemApp(app)) return@forEach
         val installer = app.installer?.takeIf { it.isNotBlank() } ?: personalInstallersByPkg[app.packageName] ?: return@forEach
         if (installer in PLAY_EQUIVALENT_INSTALLERS) return@forEach
         val manual = manualSources[app.key] ?: manualSources[app.packageName]
@@ -225,8 +280,8 @@ internal fun resolveAppSource(
         if (parsed != null) return SourceOption(parsed.groupId, parsed.groupLabel)
         return SourceOption("custom:${manual.trim().lowercase()}", manual.trim())
     }
-    if (isMotorolaSystemApp(app)) {
-        return SourceOption(SOURCE_MOTOROLA, "Motorola")
+    deviceBrandFor(app)?.let { brand ->
+        return SourceOption("system:${brand.key}", brand.label)
     }
     val effectiveInstaller = app.installer?.takeIf { it.isNotBlank() } ?: personalInstallersByPkg[app.packageName]
     if (effectiveInstaller in PLAY_EQUIVALENT_INSTALLERS || app.isSystem) {
@@ -350,9 +405,11 @@ internal fun CompactFilterChip(
         shape = shape,
     ) {
         Box(
-            modifier = Modifier
-                .fillMaxHeight()
-                .then(if (label != null) Modifier.padding(horizontal = 10.dp) else Modifier),
+            modifier = if (label == null) {
+                Modifier.fillMaxSize()
+            } else {
+                Modifier.fillMaxHeight().padding(horizontal = 10.dp)
+            },
             contentAlignment = Alignment.Center,
         ) {
             if (label == null) {
@@ -507,6 +564,7 @@ internal fun StorageAnalyticsScreen(
     onClearAppCache: (ManagedApp) -> Unit,
     onClearAppStorage: (ManagedApp) -> Unit,
     onUninstallApp: (ManagedApp) -> Unit,
+    onAppInfoApp: (ManagedApp) -> Unit,
 ) {
     val context = LocalContext.current
     val analyticsListState = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -664,7 +722,7 @@ internal fun StorageAnalyticsScreen(
                             )
                         }
                     }
-                    ToolChip(if (sortDescending) "↓ Size" else "↑ Size", sky) {
+                    ToolChip(if (sortDescending) "↓ Size" else "↑ Size", sky, shape = RoundedCornerShape(22.dp)) {
                         sortDescending = !sortDescending
                     }
                     Spacer(Modifier.width(6.dp))
@@ -685,7 +743,7 @@ internal fun StorageAnalyticsScreen(
             Spacer(Modifier.height(8.dp))
 
             val chipHeight = 36.dp
-            val chipShape = RoundedCornerShape(14.dp)
+            val chipShape = AppRoundedCornerShape(14.dp)
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -816,7 +874,7 @@ internal fun StorageAnalyticsScreen(
 
             if (filteredApps.isEmpty()) {
                 item(key = "empty") {
-                    GlassSurface(sky, Modifier.fillMaxWidth(), RoundedCornerShape(18.dp)) {
+                    GlassSurface(sky, Modifier.fillMaxWidth(), AppRoundedCornerShape(18.dp)) {
                         Column(
                             Modifier.fillMaxWidth().padding(18.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -869,25 +927,33 @@ internal fun StorageAnalyticsScreen(
     if (cacheOverlayOpen) {
         Dialog(onDismissRequest = { cacheOverlayOpen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             ApplyDialogDim()
-            GlassSurface(sky, Modifier.fillMaxWidth(.96f).fillMaxHeight(.92f), RoundedCornerShape(26.dp), surfaceColor = ModalBackground) {
+            GlassSurface(sky, Modifier.fillMaxWidth(.96f).fillMaxHeight(.92f), AppRoundedCornerShape(26.dp), surfaceColor = ModalBackground) {
                 Column(Modifier.fillMaxSize().padding(14.dp)) {
-                    GlassSurface(sky, Modifier.fillMaxWidth().weight(1.05f), RoundedCornerShape(20.dp)) {
-                        Row(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("CACHE", color = Green, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
-                                Text(formatAnalyticsBytes(cacheApps.sumOf { it.storage.cache ?: 0L }), color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                                Text("Total cache reported for visible apps", color = Muted, fontSize = 10.sp)
+                    Column(Modifier.fillMaxWidth().weight(1.25f)) {
+                        GlassSurface(sky, Modifier.fillMaxWidth().weight(1.15f), AppRoundedCornerShape(20.dp)) {
+                            Row(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("CACHE", color = Green, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+                                    Text(formatAnalyticsBytes(cacheApps.sumOf { it.storage.cache ?: 0L }), color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                                    Text("Total cache reported for visible apps", color = Muted, fontSize = 10.sp)
+                                }
+                                Text("×", Modifier.clickable { cacheOverlayOpen = false }.padding(8.dp), color = Muted, fontSize = 22.sp)
                             }
-                            Text("×", Modifier.clickable { cacheOverlayOpen = false }.padding(8.dp), color = Muted, fontSize = 22.sp)
                         }
+                        Spacer(Modifier.height(8.dp))
+                        CacheOverlayAction(
+                            "Clear Cache",
+                            sky,
+                            Modifier.fillMaxWidth().weight(1f),
+                            height = null,
+                            accent = true,
+                        ) { onClearAllCache(cacheApps.filter { (it.storage.cache ?: 0L) > 0L }) }
                     }
                     Spacer(Modifier.height(8.dp))
-                    CacheOverlayAction("Clear Cache", sky, Modifier.fillMaxWidth()) { onClearAllCache(cacheApps.filter { (it.storage.cache ?: 0L) > 0L }) }
-                    Spacer(Modifier.height(8.dp))
-                    GlassSurface(sky, Modifier.fillMaxWidth().weight(2f), RoundedCornerShape(20.dp)) {
+                    GlassSurface(sky, Modifier.fillMaxWidth().weight(2f), AppRoundedCornerShape(20.dp)) {
                         LazyColumn(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             items(cacheApps, key = { "cache:${it.key}" }) { app ->
-                                GlassSurface(sky, Modifier.fillMaxWidth().height(48.dp).clickable { selectedCacheApp = app }, RoundedCornerShape(13.dp)) {
+                                GlassSurface(sky, Modifier.fillMaxWidth().height(48.dp).clickable { selectedCacheApp = app }, AppRoundedCornerShape(13.dp)) {
                                     Row(Modifier.fillMaxSize().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                                         AppIconShell(app.icon, app.label, size = 30.dp)
                                         Spacer(Modifier.width(9.dp))
@@ -905,7 +971,7 @@ internal fun StorageAnalyticsScreen(
     selectedCacheApp?.let { app ->
         Dialog(onDismissRequest = { selectedCacheApp = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             ApplyDialogDim()
-            GlassSurface(sky, Modifier.fillMaxWidth(.90f), RoundedCornerShape(24.dp), surfaceColor = ModalBackground) {
+            GlassSurface(sky, Modifier.fillMaxWidth(.90f), AppRoundedCornerShape(24.dp), surfaceColor = ModalBackground) {
                 Column(Modifier.padding(14.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                         CacheMetric("Total Data", app.storage.total, sky)
@@ -922,7 +988,10 @@ internal fun StorageAnalyticsScreen(
                         CacheOverlayAction("Clear Storage", sky, Modifier.weight(1f)) { onClearAppStorage(app) }
                     }
                     Spacer(Modifier.height(7.dp))
-                    CacheOverlayAction("Uninstall", sky, Modifier.fillMaxWidth()) { onUninstallApp(app) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        CacheOverlayAction("App info", sky, Modifier.weight(1f)) { onAppInfoApp(app) }
+                        CacheOverlayAction("Uninstall", sky, Modifier.weight(1f)) { onUninstallApp(app) }
+                    }
                 }
             }
         }
@@ -937,7 +1006,7 @@ private fun StorageOverviewCard(
     onRequestUsageAccess: () -> Unit,
     onCacheClick: () -> Unit,
 ) {
-    GlassSurface(sky, Modifier.fillMaxWidth(), RoundedCornerShape(20.dp)) {
+    GlassSurface(sky, Modifier.fillMaxWidth(), AppRoundedCornerShape(20.dp)) {
         Column(Modifier.padding(14.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -1003,9 +1072,9 @@ private fun StorageOverviewCard(
 private fun OverviewStatPill(label: String, value: String, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
     Column(
         modifier.then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(AppRoundedCornerShape(12.dp))
             .background(ModalInsetFill)
-            .border(0.5.dp, ModalInsetBorder, RoundedCornerShape(12.dp))
+            .border(0.5.dp, ModalInsetBorder, AppRoundedCornerShape(12.dp))
             .padding(horizontal = 10.dp, vertical = 7.dp),
     ) {
         Text(label, color = Muted, fontSize = 9.sp)
@@ -1021,7 +1090,7 @@ private fun RowScope.CacheMetric(label: String, bytes: Long?, sky: Unit) {
         "Cache Data" -> Color(0xFFFFB76E)
         else -> Green
     }
-    GlassSurface(sky, Modifier.weight(1f).height(74.dp), RoundedCornerShape(14.dp)) {
+    GlassSurface(sky, Modifier.weight(1f).height(74.dp), AppRoundedCornerShape(14.dp)) {
         Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 9.dp), verticalArrangement = Arrangement.SpaceBetween) {
             Box(Modifier.width(28.dp).height(3.dp).clip(CircleShape).background(accent))
             Text(label, color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Medium)
@@ -1031,10 +1100,28 @@ private fun RowScope.CacheMetric(label: String, bytes: Long?, sky: Unit) {
 }
 
 @Composable
-private fun CacheOverlayAction(label: String, sky: Unit, modifier: Modifier, onClick: () -> Unit) {
-    GlassSurface(sky, modifier.height(42.dp).jellyBounce(scaleDown = .96f, onClick = onClick), RoundedCornerShape(14.dp)) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(label, color = Ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+private fun CacheOverlayAction(
+    label: String,
+    sky: Unit,
+    modifier: Modifier,
+    height: Dp? = 42.dp,
+    accent: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val sized = if (height != null) modifier.height(height) else modifier
+    GlassSurface(sky, sized.jellyBounce(scaleDown = .96f, onClick = onClick), AppRoundedCornerShape(14.dp)) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(if (accent) Modifier.background(Green.copy(alpha = 0.14f)) else Modifier),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                label,
+                color = if (accent) Green else Ink,
+                fontSize = if (height == null) 13.sp else 11.sp,
+                fontWeight = if (accent) FontWeight.Bold else FontWeight.SemiBold,
+            )
         }
     }
 }
@@ -1045,7 +1132,7 @@ private fun StorageChartCard(
     summary: StorageSummary,
     sky: Unit,
 ) {
-    GlassSurface(sky, Modifier.fillMaxWidth(), RoundedCornerShape(20.dp)) {
+    GlassSurface(sky, Modifier.fillMaxWidth(), AppRoundedCornerShape(20.dp)) {
         Column(Modifier.padding(14.dp)) {
             Text("STORAGE DISTRIBUTION", color = Green, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
             Spacer(Modifier.height(10.dp))
@@ -1145,7 +1232,7 @@ private fun AnalyticsAppRow(
     sky: Unit,
     onClick: () -> Unit,
 ) {
-    GlassSurface(sky, Modifier.fillMaxWidth().jellyBounce(scaleDown = 0.96f, onClick = onClick), RoundedCornerShape(18.dp)) {
+    GlassSurface(sky, Modifier.fillMaxWidth().jellyBounce(scaleDown = 0.96f, onClick = onClick), AppRoundedCornerShape(18.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             AppIconShell(app.icon, app.label, size = 40.dp)
             Spacer(Modifier.width(10.dp))

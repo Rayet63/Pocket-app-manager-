@@ -1,7 +1,20 @@
+import java.io.File
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.compose")
+}
+
+// Release signing lives outside the repository so the keystore and password never reach Git.
+// Create ~/.keys/pocket-keystore.properties (or copy the sample) to enable release signing.
+val signingPropertiesFile = File(System.getProperty("user.home"), ".keys/pocket-keystore.properties")
+val signingProperties = Properties().apply {
+    if (signingPropertiesFile.exists()) {
+        FileInputStream(signingPropertiesFile).use { load(it) }
+    }
 }
 
 android {
@@ -16,8 +29,11 @@ android {
         applicationId = "dev.antigem.appmanager"
         minSdk = 26
         targetSdk = 35
-        versionCode = 25
+        versionCode = 27
         versionName = "2.2.8"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     compileOptions {
@@ -26,6 +42,34 @@ android {
     }
 
     buildFeatures { compose = true }
+
+    signingConfigs {
+        if (signingPropertiesFile.exists()) {
+            create("release") {
+                storeFile = File(signingProperties.getProperty("storeFile"))
+                storePassword = signingProperties.getProperty("storePassword")
+                keyAlias = signingProperties.getProperty("keyAlias")
+                keyPassword = signingProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            // Falls back to the debug key for local builds on machines without the release key.
+            signingConfig = if (signingPropertiesFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
+        }
+    }
 
 }
 

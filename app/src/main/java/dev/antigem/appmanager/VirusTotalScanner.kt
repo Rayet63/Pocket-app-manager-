@@ -852,7 +852,7 @@ internal fun VtSettingsSection(
     var feedback by remember { mutableStateOf<VtKeyValidationResult?>(null) }
 
     Spacer(Modifier.height(12.dp))
-    GlassSurface(sky, Modifier.fillMaxWidth(), RoundedCornerShape(18.dp)) {
+    GlassSurface(sky, Modifier.fillMaxWidth(), AppRoundedCornerShape(18.dp)) {
         Column(Modifier.padding(14.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -874,9 +874,9 @@ internal fun VtSettingsSection(
                         Modifier
                             .weight(1f)
                             .height(38.dp)
-                            .clip(RoundedCornerShape(11.dp))
+                            .clip(AppRoundedCornerShape(11.dp))
                             .background(ModalInsetFill)
-                            .border(0.75.dp, ModalInsetBorder, RoundedCornerShape(11.dp))
+                            .border(0.75.dp, ModalInsetBorder, AppRoundedCornerShape(11.dp))
                             .padding(horizontal = 10.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {
@@ -1030,9 +1030,9 @@ internal fun VtAppDetailsSection(
         Box(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
+                .clip(AppRoundedCornerShape(14.dp))
                 .background(ModalInsetFill)
-                .border(0.75.dp, if (effectiveStatus == VtStatus.MALICIOUS || effectiveStatus == VtStatus.SUSPICIOUS) accent else ModalInsetBorder, RoundedCornerShape(14.dp))
+                .border(0.75.dp, if (effectiveStatus == VtStatus.MALICIOUS || effectiveStatus == VtStatus.SUSPICIOUS) accent else ModalInsetBorder, AppRoundedCornerShape(14.dp))
                 .padding(10.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1102,7 +1102,7 @@ internal fun VtAppDetailsSection(
                         else -> "Recheck VT"
                     },
                     sky = Unit,
-                    shape = RoundedCornerShape(15.dp),
+                    shape = AppRoundedCornerShape(15.dp),
                     modifier = Modifier.weight(1f),
                     onClick = onScanNow,
                     enabled = !isScanning && fingerprint?.baseSha256 != null,
@@ -1113,7 +1113,7 @@ internal fun VtAppDetailsSection(
                 InfoActionCapsule(
                     label = "Open VT report",
                     sky = Unit,
-                    shape = RoundedCornerShape(15.dp),
+                    shape = AppRoundedCornerShape(15.dp),
                     modifier = Modifier.weight(1f),
                     onClick = {
                         runCatching {
@@ -1320,7 +1320,7 @@ internal fun VtSecurityScreen(
             Spacer(Modifier.height(8.dp))
 
             val chipHeight = 34.dp
-            val chipShape = RoundedCornerShape(13.dp)
+            val chipShape = AppRoundedCornerShape(13.dp)
             val anyFilterActive = activeFilter != VtFilter.ALL ||
                 selectedProfiles.isNotEmpty() ||
                 selectedSourceIds.isNotEmpty() ||
@@ -1456,9 +1456,9 @@ internal fun VtSecurityScreen(
                     Modifier
                         .weight(1f)
                         .height(34.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(AppRoundedCornerShape(12.dp))
                         .background(ModalInsetFill)
-                        .border(0.75.dp, ModalInsetBorder, RoundedCornerShape(12.dp))
+                        .border(0.75.dp, ModalInsetBorder, AppRoundedCornerShape(12.dp))
                         .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
@@ -1478,19 +1478,19 @@ internal fun VtSecurityScreen(
                     )
                 }
                 if (batchRunning) {
-                    ToolChip("Stop", sky, height = 34.dp, shape = RoundedCornerShape(12.dp), onClick = onCancelBatch)
+                    ToolChip("Stop", sky, height = 34.dp, shape = AppRoundedCornerShape(12.dp), onClick = onCancelBatch)
                 } else {
                     if (selectedKeys.isNotEmpty()) {
                         val toScan = apps.filter { it.key in selectedKeys }
-                        ToolChip("Scan (${toScan.size})", sky, height = 34.dp, shape = RoundedCornerShape(12.dp)) {
+                        ToolChip("Scan (${toScan.size})", sky, height = 34.dp, shape = AppRoundedCornerShape(12.dp)) {
                             onScanApps(toScan)
                         }
                     } else if (unscannedApps.isNotEmpty()) {
-                        ToolChip("Scan unscanned", sky, height = 34.dp, shape = RoundedCornerShape(12.dp)) {
+                        ToolChip("Scan unscanned", sky, height = 34.dp, shape = AppRoundedCornerShape(12.dp)) {
                             onScanApps(unscannedApps)
                         }
                     } else if (outdatedApps.isNotEmpty()) {
-                        ToolChip("Recheck outdated", sky, height = 34.dp, shape = RoundedCornerShape(12.dp)) {
+                        ToolChip("Recheck outdated", sky, height = 34.dp, shape = AppRoundedCornerShape(12.dp)) {
                             onScanApps(outdatedApps)
                         }
                     }
@@ -1499,20 +1499,20 @@ internal fun VtSecurityScreen(
         }
 
         if (!VtKeyStore.hasKey(context)) {
-            GlassSurface(sky, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), RoundedCornerShape(18.dp)) {
+            GlassSurface(sky, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), AppRoundedCornerShape(18.dp)) {
                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("VirusTotal API key needed", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         Text("Cached scan results still show offline. Add your API key in Settings to scan apps.", color = Muted, fontSize = 10.sp)
                     }
                     Spacer(Modifier.width(8.dp))
-                    ToolChip("Configure", sky, height = 32.dp, shape = RoundedCornerShape(11.dp), onClick = onOpenSettings)
+                    ToolChip("Configure", sky, height = 32.dp, shape = AppRoundedCornerShape(11.dp), onClick = onOpenSettings)
                 }
             }
         }
 
         if (batchRunning || !batchProgressText.isNullOrBlank()) {
-            GlassSurface(sky, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), RoundedCornerShape(16.dp)) {
+            GlassSurface(sky, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), AppRoundedCornerShape(16.dp)) {
                 Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                     if (batchRunning) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Green)
                     Spacer(Modifier.height(4.dp))
@@ -1540,7 +1540,7 @@ internal fun VtSecurityScreen(
                 GlassSurface(
                     sky,
                     Modifier.fillMaxWidth().jellyBounce(scaleDown = 0.97f) { onAppClick(app) },
-                    RoundedCornerShape(19.dp),
+                    AppRoundedCornerShape(19.dp),
                 ) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
@@ -1572,7 +1572,7 @@ internal fun VtSecurityScreen(
                             }
                         }
                         Spacer(Modifier.width(6.dp))
-                        ToolChip(if (scanning) "..." else "Scan", sky, height = 32.dp, shape = RoundedCornerShape(11.dp)) {
+                        ToolChip(if (scanning) "..." else "Scan", sky, height = 32.dp, shape = AppRoundedCornerShape(11.dp)) {
                             if (!scanning) onScanApps(listOf(app))
                         }
                     }

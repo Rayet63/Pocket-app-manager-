@@ -253,7 +253,7 @@ internal object AppearanceStore {
         AppSettings.theme.value = runCatching {
             AppTheme.valueOf(preset.optString("theme", AppTheme.AMOLED.name))
         }.getOrDefault(AppTheme.AMOLED)
-        AppSettings.darkMode.value = preset.optBoolean("dark", true)
+        AppSettings.darkMode.value = true
         AppSettings.pureBlack.value = preset.optBoolean("pureBlack", false)
         AppSettings.customAccent.value = preset.optString("accent")
             .takeIf { it.isNotBlank() }

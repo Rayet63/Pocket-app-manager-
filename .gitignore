@@ -7,3 +7,8 @@ local.properties
 backup/
 Complete_App_Source_Code.txt
 PocketAppManager_Compact.txt
+
+# Release signing material must never be committed.
+*.jks
+*.keystore
+keystore.properties

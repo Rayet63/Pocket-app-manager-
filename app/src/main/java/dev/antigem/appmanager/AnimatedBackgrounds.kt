@@ -16,12 +16,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -65,7 +63,7 @@ internal fun AnimatedBackgroundLayer(
     Box(modifier.fillMaxSize()) {
         val parallax = rememberParallaxTilt(enabled = enableParallax && speedMultiplier > 0f)
         when (type) {
-            BackgroundType.SPACE -> SpaceBackground(isDark, isAmoled, accent, parallax, speedMultiplier, isScrolling)
+            BackgroundType.SPACE -> SpaceBackground(isDark, isAmoled, parallax, speedMultiplier, isScrolling)
             BackgroundType.CIRCLES -> CirclesBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier, isScrolling)
             BackgroundType.PARTICLES -> ParticlesBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier, isScrolling)
             BackgroundType.GRID -> GridBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier, isScrolling)
@@ -162,7 +160,7 @@ private fun rememberAnimatedClock(speedMultiplier: Float, isScrolling: () -> Boo
 
 // --- 1. SPACE BACKGROUND (3D starfield + twinkling + occasional meteor) ---
 
-private const val STAR_COUNT = 240
+private const val STAR_COUNT = 300
 
 private class StarField {
     val x = FloatArray(STAR_COUNT)
@@ -180,21 +178,21 @@ private class StarField {
         for (i in 0 until STAR_COUNT) {
             val depthLayer = i / STAR_COUNT.toFloat()
             place(i, (i * 137.5f) % 360f)
-            size[i] = 0.7f + Random.nextFloat() * 1.25f
-            baseAlpha[i] = 0.55f + Random.nextFloat() * 0.45f
-            tint[i] = Random.nextFloat().let { if (it < 0.65f) 0 else if (it < 0.85f) 1 else 2 }
+            size[i] = 0.67f + Random.nextFloat() * 1.17f
+            baseAlpha[i] = 0.6f + Random.nextFloat() * 0.4f
+            tint[i] = Random.nextFloat().let { if (it < 0.7f) 0 else if (it < 0.88f) 1 else 2 }
             twinkleRate[i] = 0.5f + Random.nextFloat()
             twinkle[i] = Random.nextFloat() * TWO_PI
             depth[i] = depthLayer
-            speed[i] = 0.28f + depthLayer * 1.9f
+            speed[i] = 0.3f + depthLayer * 2.2f
             progress[i] = Random.nextFloat()
         }
     }
 
     fun advance(deltaMs: Float) {
-        val travel = 0.0022f * (deltaMs / 16.67f)
+        val travel = 0.0025f * (deltaMs / 16.67f)
         for (i in 0 until STAR_COUNT) {
-            twinkle[i] = (twinkle[i] + travel * 36f * twinkleRate[i]) % TWO_PI
+            twinkle[i] = (twinkle[i] + travel * 40f * twinkleRate[i]) % TWO_PI
             progress[i] += travel * speed[i]
             if (progress[i] >= 1f) {
                 progress[i] -= 1f
@@ -208,7 +206,7 @@ private class StarField {
         var distance: Float
         do {
             distance = sqrt(Random.nextFloat()) * 1.5f
-        } while (distance < 0.14f)
+        } while (distance < 0.15f)
         x[i] = cos(angleRad) * distance
         y[i] = sin(angleRad) * distance
     }
@@ -222,64 +220,19 @@ private data class MeteorState(
     val depth: Float,
 )
 
-/**
- * Caches the two full-screen nebula shaders for the current viewport. Without this they were
- * rebuilt (native shader allocation included) on every single frame.
- */
-private class NebulaGlowCache(
-    private val isDark: Boolean,
-    private val isAmoled: Boolean,
-    private val accent: Color,
-    private val warm: Color,
-) {
-    var center1 = Offset.Zero
-    var center2 = Offset.Zero
-    var radius1 = 0f
-    var radius2 = 0f
-    var brush1: Brush = Brush.radialGradient(listOf(Color.Transparent, Color.Transparent))
-    var brush2: Brush = Brush.radialGradient(listOf(Color.Transparent, Color.Transparent))
-    private var width = -1f
-    private var height = -1f
-
-    fun ensure(size: Size) {
-        if (size.width == width && size.height == height) return
-        width = size.width
-        height = size.height
-        val nebulaAlpha = when {
-            isAmoled -> 0.11f
-            isDark -> 0.17f
-            else -> 0.10f
-        }
-        center1 = Offset(width * 0.8f, height * 0.2f)
-        center2 = Offset(width * 0.15f, height * 0.75f)
-        radius1 = width * 0.75f
-        radius2 = width * 0.55f
-        brush1 = Brush.radialGradient(
-            colors = listOf(accent.copy(alpha = nebulaAlpha), Color.Transparent),
-            center = center1,
-            radius = radius1,
-        )
-        brush2 = Brush.radialGradient(
-            colors = listOf(warm.copy(alpha = nebulaAlpha * 0.6f), Color.Transparent),
-            center = center2,
-            radius = radius2,
-        )
-    }
-}
-
 @Composable
 private fun SpaceBackground(
     isDark: Boolean,
     isAmoled: Boolean,
-    accent: Color,
     parallax: State<Offset>,
     speedMultiplier: Float,
     isScrolling: () -> Boolean = { false },
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
-    val starTints = remember(isDark, accent) {
-        if (isDark) listOf(Color.White, accent.copy(alpha = 0.95f), Color(0xFFFFE4BE))
-        else listOf(Color(0xFF1A2530), accent, Color(0xFF5C4223))
+    // Fixed sky temperatures, not the theme accent, so the field reads the same in every theme.
+    val starTints = remember(isDark) {
+        if (isDark) listOf(Color.White, Color(0xFFCAD8FF), Color(0xFFFFE6C2))
+        else listOf(Color(0xFF1A2530), Color(0xFF213A6B), Color(0xFF5C4223))
     }
     val stars = remember { StarField() }
     val step = remember { mutableIntStateOf(0) }
@@ -337,13 +290,9 @@ private fun SpaceBackground(
         }
     }
 
-    val nebulaCache = remember(isDark, isAmoled, accent, starTints[2]) {
-        NebulaGlowCache(isDark = isDark, isAmoled = isAmoled, accent = accent, warm = starTints[2])
-    }
     Spacer(
         Modifier.fillMaxSize().drawBehind {
-            val glow = nebulaCache
-            glow.ensure(size)
+            if (isDark || isAmoled) drawRect(Color.Black, size = size)
             val width = size.width
             val height = size.height
             val centerX = width * 0.5f
@@ -354,13 +303,6 @@ private fun SpaceBackground(
 
             // Read the animation tick so this draw block is invalidated every frame.
             step.intValue
-
-            translate(tiltX * 0.6f, tiltY * 0.6f) {
-                drawCircle(brush = glow.brush1, radius = glow.radius1, center = glow.center1)
-            }
-            translate(tiltX * 0.4f, tiltY * 0.4f) {
-                drawCircle(brush = glow.brush2, radius = glow.radius2, center = glow.center2)
-            }
 
             for (i in 0 until STAR_COUNT) {
                 val z = (1f - stars.progress[i]).coerceAtLeast(0.01f)
@@ -386,10 +328,8 @@ private fun SpaceBackground(
                 val color = starTints[stars.tint[i]]
                 val head = Offset(finalX, finalY)
 
-                if (finalSize > 1.8f) {
-                    drawCircle(color = color, radius = finalSize * 1.8f, center = head, alpha = alpha * 0.20f)
-                }
-                drawCircle(color = color, radius = finalSize, center = head, alpha = alpha)
+                drawCircle(color = color, radius = finalSize * 1.8f, center = head, alpha = alpha * 0.20f)
+                drawCircle(color = color, radius = finalSize * 1.1f, center = head, alpha = alpha)
             }
 
             meteors.indices.forEach { slot ->
@@ -408,26 +348,28 @@ private fun SpaceBackground(
 
                 drawLine(
                     brush = Brush.linearGradient(
-                        0f to starColor.copy(alpha = 0.32f),
+                        0f to starColor.copy(alpha = 0.3f),
+                        0.6f to starColor.copy(alpha = 0.15f),
                         1f to Color.Transparent,
                         start = Offset(curX, curY),
                         end = Offset(tailX, tailY),
                     ),
                     start = Offset(curX, curY),
                     end = Offset(tailX, tailY),
-                    strokeWidth = 4.5f * density,
+                    strokeWidth = 5.2f * density,
                     cap = StrokeCap.Round,
                 )
                 drawLine(
                     brush = Brush.linearGradient(
                         0f to starColor.copy(alpha = 0.95f),
+                        0.5f to starColor.copy(alpha = 0.6f),
                         1f to Color.Transparent,
                         start = Offset(curX, curY),
                         end = Offset(tailX, tailY),
                     ),
                     start = Offset(curX, curY),
                     end = Offset(tailX, tailY),
-                    strokeWidth = 1.4f * density,
+                    strokeWidth = 1.3f * density,
                     cap = StrokeCap.Round,
                 )
             }
