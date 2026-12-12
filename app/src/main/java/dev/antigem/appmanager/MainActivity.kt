@@ -2382,7 +2382,7 @@ private fun SettingsDialog(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             SparkleGlyph(Green, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("What's new in 2.2.8", color = Ink, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                            Text("What's new in 2.2.9", color = Ink, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.weight(1f))
                             Text("×", Modifier.clickable { whatsNewOpen = false }.padding(5.dp), color = Muted, fontSize = 22.sp)
                         }
                         listOf(
