@@ -24,7 +24,7 @@ internal data class AppearanceTraits(
     val dark: Boolean = true,
     val amoled: Boolean = false,
     val pureBlack: Boolean = false,
-    val liquidGlass: Boolean = true,
+    val liquidGlass: Boolean = false,
     val outlines: Boolean = true,
     val parallax: Boolean = true,
     val blur: Float = 0f,
@@ -179,6 +179,8 @@ internal object AppearanceStore {
             .putString("theme", AppSettings.theme.value.name)
             .putString("custom_accent", AppSettings.customAccent.value?.let(::colorToHex).orEmpty())
             .putBoolean("liquid_glass", AppSettings.liquidGlass.value)
+            .putBoolean("settings_icon_custom", AppSettings.settingsIconCustom.value)
+            .putBoolean("refresh_icon_custom", AppSettings.refreshIconCustom.value)
             .putBoolean("outlines", AppSettings.outlines.value)
             .putString("background_type", AppSettings.background.value.name)
             .putBoolean("parallax", AppSettings.parallax.value)

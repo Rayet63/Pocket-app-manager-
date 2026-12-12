@@ -852,13 +852,7 @@ internal fun VtSettingsSection(
     var feedback by remember { mutableStateOf<VtKeyValidationResult?>(null) }
 
     Spacer(Modifier.height(12.dp))
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(ModalInsetFill)
-            .border(0.75.dp, ModalInsetBorder, RoundedCornerShape(18.dp)),
-    ) {
+    GlassSurface(sky, Modifier.fillMaxWidth(), RoundedCornerShape(18.dp)) {
         Column(Modifier.padding(14.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -870,12 +864,7 @@ internal fun VtSettingsSection(
                         fontSize = 10.sp,
                     )
                 }
-                OutlinedButton(
-                    onClick = onOpenScanner,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text("Open ›", fontSize = 11.sp, color = Green)
-                }
+                GlassButtonCapsule("Open ›", sky, textColor = Green, onClick = onOpenScanner)
             }
 
             if (editingKey || !hasStoredKey) {
@@ -913,7 +902,10 @@ internal fun VtSettingsSection(
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
+                    GlassButtonCapsule(
+                        label = if (validating) "Testing..." else "Save & Validate",
+                        sky = sky,
+                        modifier = Modifier.weight(1f),
                         enabled = keyInput.isNotBlank() && !validating,
                         onClick = {
                             if (VtKeyStore.saveKey(context, keyInput)) {
@@ -931,24 +923,18 @@ internal fun VtSettingsSection(
                                 feedback = VtKeyValidationResult(false, "Could not encrypt key with Android Keystore.")
                             }
                         },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    ) {
-                        Text(if (validating) "Testing..." else "Save & Validate", fontSize = 11.sp, maxLines = 1)
-                    }
+                    )
                     if (hasStoredKey) {
-                        OutlinedButton(
-                            onClick = { editingKey = false; keyInput = "" },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text("Cancel", fontSize = 11.sp)
-                        }
+                        GlassButtonCapsule("Cancel", sky, onClick = { editingKey = false; keyInput = "" })
                     }
                 }
             } else {
                 Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
+                    GlassButtonCapsule(
+                        label = if (validating) "Checking..." else "Test key",
+                        sky = sky,
+                        modifier = Modifier.weight(1f),
                         enabled = !validating,
                         onClick = {
                             validating = true
@@ -959,19 +945,13 @@ internal fun VtSettingsSection(
                                 validating = false
                             }
                         },
+                    )
+                    GlassButtonCapsule("Update", sky, Modifier.weight(1f), onClick = { editingKey = true; feedback = null })
+                    GlassButtonCapsule(
+                        label = "Remove",
+                        sky = sky,
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    ) {
-                        Text(if (validating) "Checking..." else "Test key", fontSize = 11.sp, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { editingKey = true; feedback = null },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    ) {
-                        Text("Update", fontSize = 11.sp, maxLines = 1)
-                    }
-                    OutlinedButton(
+                        textColor = Color(0xFFE57373),
                         onClick = {
                             VtKeyStore.clearKey(context)
                             hasStoredKey = false
@@ -981,11 +961,7 @@ internal fun VtSettingsSection(
                             feedback = VtKeyValidationResult(true, "API key removed from device.")
                             onConfigChanged()
                         },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    ) {
-                        Text("Remove", fontSize = 11.sp, color = Color(0xFFE57373), maxLines = 1)
-                    }
+                    )
                 }
             }
 
@@ -1119,33 +1095,32 @@ internal fun VtAppDetailsSection(
                     Text("Set VirusTotal API key", fontSize = 11.sp)
                 }
             } else {
-                OutlinedButton(
-                    enabled = !isScanning && fingerprint?.baseSha256 != null,
-                    onClick = onScanNow,
+                InfoActionCapsule(
+                    label = when {
+                        isScanning -> "Scanning..."
+                        report == null || report.status == VtStatus.NOT_SCANNED -> "Scan APK hash"
+                        else -> "Recheck VT"
+                    },
+                    sky = Unit,
+                    shape = RoundedCornerShape(15.dp),
                     modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        when {
-                            isScanning -> "Scanning..."
-                            report == null || report.status == VtStatus.NOT_SCANNED -> "Scan APK hash"
-                            else -> "Recheck VT"
-                        },
-                        fontSize = 11.sp,
-                    )
-                }
+                    onClick = onScanNow,
+                    enabled = !isScanning && fingerprint?.baseSha256 != null,
+                )
             }
             val shaForLink = report?.baseSha256 ?: fingerprint?.baseSha256
             if (shaForLink != null && report != null && (report.totalEngines > 0 || report.status == VtStatus.NO_REPORT)) {
-                OutlinedButton(
+                InfoActionCapsule(
+                    label = "Open VT report",
+                    sky = Unit,
+                    shape = RoundedCornerShape(15.dp),
+                    modifier = Modifier.weight(1f),
                     onClick = {
                         runCatching {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$VT_WEB_FILE_URL$shaForLink")))
                         }
                     },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Open VT report", fontSize = 11.sp)
-                }
+                )
             }
         }
 
@@ -1246,6 +1221,7 @@ internal fun VtSecurityScreen(
         filter,
         search,
     ) {
+        val learnedInstallerSources = buildLearnedInstallerSources(apps, manualSources, personalInstallersByPkg)
         val now = System.currentTimeMillis()
         apps.asSequence()
             .filter { app ->
@@ -1258,6 +1234,7 @@ internal fun VtSecurityScreen(
                     manualSources = manualSources,
                     manualPurposes = manualPurposes,
                     personalInstallersByPkg = personalInstallersByPkg,
+                    learnedInstallerSources = learnedInstallerSources,
                 )
             }
             .filter { app ->
@@ -1608,12 +1585,14 @@ internal fun VtSecurityScreen(
         FilterSortDialog(
             sort = sort,
             filter = filter,
+            usageDisplay = UsageDisplay.OFF,
             usageAccess = inventory.usageAccess,
             sky = sky,
             onSortSelected = { sort = it },
             onFilterSelected = { option ->
                 if (option != AppFilter.NEVER_USED || inventory.usageAccess) filter = option
             },
+            onUsageDisplaySelected = {},
             onReset = {
                 sort = AppSort.NAME
                 filter = AppFilter.ALL

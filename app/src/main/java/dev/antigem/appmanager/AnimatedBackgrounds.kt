@@ -10,14 +10,18 @@ import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -54,18 +58,19 @@ internal fun AnimatedBackgroundLayer(
     isAmoled: Boolean,
     enableParallax: Boolean,
     speedMultiplier: Float = 1f,
+    isScrolling: () -> Boolean = { false },
     modifier: Modifier = Modifier,
 ) {
     if (type == BackgroundType.NONE) return
     Box(modifier.fillMaxSize()) {
         val parallax = rememberParallaxTilt(enabled = enableParallax && speedMultiplier > 0f)
         when (type) {
-            BackgroundType.SPACE -> SpaceBackground(isDark, isAmoled, accent, parallax, speedMultiplier)
-            BackgroundType.CIRCLES -> CirclesBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier)
-            BackgroundType.PARTICLES -> ParticlesBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier)
-            BackgroundType.GRID -> GridBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier)
-            BackgroundType.RINGS -> RingsBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier)
-            BackgroundType.MESH -> MeshBackground(accent, secondaryAccent, isDark, isAmoled, parallax, speedMultiplier)
+            BackgroundType.SPACE -> SpaceBackground(isDark, isAmoled, accent, parallax, speedMultiplier, isScrolling)
+            BackgroundType.CIRCLES -> CirclesBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier, isScrolling)
+            BackgroundType.PARTICLES -> ParticlesBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier, isScrolling)
+            BackgroundType.GRID -> GridBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier, isScrolling)
+            BackgroundType.RINGS -> RingsBackground(accent, secondaryAccent, isDark, parallax, speedMultiplier, isScrolling)
+            BackgroundType.MESH -> MeshBackground(accent, secondaryAccent, isDark, isAmoled, parallax, speedMultiplier, isScrolling)
             BackgroundType.NONE -> Unit
         }
     }
@@ -128,7 +133,7 @@ private fun rememberParallaxTilt(enabled: Boolean): State<Offset> {
 }
 
 @Composable
-private fun rememberAnimatedClock(speedMultiplier: Float): State<Float> {
+private fun rememberAnimatedClock(speedMultiplier: Float, isScrolling: () -> Boolean = { false }): State<Float> {
     val lifecycleOwner = LocalLifecycleOwner.current
     val timeMs = remember { mutableFloatStateOf(0f) }
     val currentSpeed by rememberUpdatedState(speedMultiplier)
@@ -136,8 +141,13 @@ private fun rememberAnimatedClock(speedMultiplier: Float): State<Float> {
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             var lastNanos = 0L
+            var frameIndex = 0
             while (isActive) {
                 withFrameNanos { frameNanos ->
+                    frameIndex++
+                    // Half-rate while the list is scrolling: the motion stays continuous,
+                    // but the background leaves more GPU/CPU headroom to the list.
+                    if (frameIndex and 1 == 0 && isScrolling()) return@withFrameNanos
                     if (lastNanos != 0L && currentSpeed > 0f) {
                         val deltaMs = ((frameNanos - lastNanos) / 1_000_000f).coerceIn(0f, 64f)
                         timeMs.floatValue = (timeMs.floatValue + deltaMs * currentSpeed) % 3_600_000f
@@ -212,6 +222,51 @@ private data class MeteorState(
     val depth: Float,
 )
 
+/**
+ * Caches the two full-screen nebula shaders for the current viewport. Without this they were
+ * rebuilt (native shader allocation included) on every single frame.
+ */
+private class NebulaGlowCache(
+    private val isDark: Boolean,
+    private val isAmoled: Boolean,
+    private val accent: Color,
+    private val warm: Color,
+) {
+    var center1 = Offset.Zero
+    var center2 = Offset.Zero
+    var radius1 = 0f
+    var radius2 = 0f
+    var brush1: Brush = Brush.radialGradient(listOf(Color.Transparent, Color.Transparent))
+    var brush2: Brush = Brush.radialGradient(listOf(Color.Transparent, Color.Transparent))
+    private var width = -1f
+    private var height = -1f
+
+    fun ensure(size: Size) {
+        if (size.width == width && size.height == height) return
+        width = size.width
+        height = size.height
+        val nebulaAlpha = when {
+            isAmoled -> 0.11f
+            isDark -> 0.17f
+            else -> 0.10f
+        }
+        center1 = Offset(width * 0.8f, height * 0.2f)
+        center2 = Offset(width * 0.15f, height * 0.75f)
+        radius1 = width * 0.75f
+        radius2 = width * 0.55f
+        brush1 = Brush.radialGradient(
+            colors = listOf(accent.copy(alpha = nebulaAlpha), Color.Transparent),
+            center = center1,
+            radius = radius1,
+        )
+        brush2 = Brush.radialGradient(
+            colors = listOf(warm.copy(alpha = nebulaAlpha * 0.6f), Color.Transparent),
+            center = center2,
+            radius = radius2,
+        )
+    }
+}
+
 @Composable
 private fun SpaceBackground(
     isDark: Boolean,
@@ -219,6 +274,7 @@ private fun SpaceBackground(
     accent: Color,
     parallax: State<Offset>,
     speedMultiplier: Float,
+    isScrolling: () -> Boolean = { false },
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val starTints = remember(isDark, accent) {
@@ -232,8 +288,11 @@ private fun SpaceBackground(
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             var lastNanos = 0L
+            var frameIndex = 0
             while (isActive) {
                 withFrameNanos { frameNanos ->
+                    frameIndex++
+                    if (frameIndex and 1 == 0 && isScrolling()) return@withFrameNanos
                     if (lastNanos != 0L && currentSpeed > 0f) {
                         val deltaMs = ((frameNanos - lastNanos) / 1_000_000f).coerceIn(0f, 50f) * currentSpeed
                         stars.advance(deltaMs)
@@ -278,112 +337,102 @@ private fun SpaceBackground(
         }
     }
 
-    Canvas(Modifier.fillMaxSize()) {
-        step.intValue
-        val width = size.width
-        val height = size.height
-        val centerX = width * 0.5f
-        val centerY = height * 0.5f
-        val tiltX = parallax.value.x * 16f * density
-        val tiltY = parallax.value.y * 16f * density
-        val cullMargin = 48f * density
-
-        // Subtle nebula glow in the center/corner using theme accent
-        val nebulaAlpha = when {
-            isAmoled -> 0.11f
-            isDark -> 0.17f
-            else -> 0.10f
-        }
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(accent.copy(alpha = nebulaAlpha), Color.Transparent),
-                center = Offset(width * 0.8f + tiltX * 0.6f, height * 0.2f + tiltY * 0.6f),
-                radius = width * 0.75f,
-            ),
-            radius = width * 0.75f,
-            center = Offset(width * 0.8f + tiltX * 0.6f, height * 0.2f + tiltY * 0.6f),
-        )
-        // Second nebula glow opposite corner
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(starTints[2].copy(alpha = nebulaAlpha * 0.6f), Color.Transparent),
-                center = Offset(width * 0.15f + tiltX * 0.4f, height * 0.75f + tiltY * 0.4f),
-                radius = width * 0.55f,
-            ),
-            radius = width * 0.55f,
-            center = Offset(width * 0.15f + tiltX * 0.4f, height * 0.75f + tiltY * 0.4f),
-        )
-
-        for (i in 0 until STAR_COUNT) {
-            val z = (1f - stars.progress[i]).coerceAtLeast(0.01f)
-            if (z !in 0.05f..1.5f) continue
-            val perspective = 1f / z
-            val baseX = stars.x[i] * width * 0.5f
-            val baseY = stars.y[i] * height * 0.5f
-            val parallaxStrength = stars.depth[i] * 2.5f * (1f - z.coerceIn(0f, 1f))
-            val finalX = centerX + baseX * perspective + tiltX * parallaxStrength
-            val finalY = centerY + baseY * perspective + tiltY * parallaxStrength
-            if (finalX < -cullMargin || finalX > width + cullMargin || finalY < -cullMargin || finalY > height + cullMargin) continue
-
-            val finalSize = stars.size[i] * density * perspective * 0.45f
-            val fadeIn = if (z > 1.3f) ((1.5f - z) / 0.2f).coerceIn(0f, 1f) else 1f
-            val fadeOut = if (z < 0.15f) (z / 0.15f).coerceIn(0f, 1f) else 1f
-            val distAlpha = when {
-                z > 0.6f -> ((1f - z) / 0.4f).coerceIn(0f, 1f)
-                z < 0.3f -> (z / 0.3f).coerceIn(0f, 1f)
-                else -> 1f
-            }
-            val twinkle = if (z > 0.5f) 0.7f + 0.3f * sin(stars.twinkle[i]) else 1f
-            val alpha = (stars.baseAlpha[i] * distAlpha * fadeIn * fadeOut * twinkle).coerceIn(0f, 1f)
-            val color = starTints[stars.tint[i]]
-            val head = Offset(finalX, finalY)
-
-            if (finalSize > 1.8f) {
-                drawCircle(color = color, radius = finalSize * 1.8f, center = head, alpha = alpha * 0.20f)
-            }
-            drawCircle(color = color, radius = finalSize, center = head, alpha = alpha)
-        }
-
-        meteors.indices.forEach { slot ->
-            val m = meteors[slot].value ?: return@forEach
-            val p = meteorProgresses[slot].value
-            val angleRad = (m.angle * PI / 180.0).toFloat()
-            val cosA = cos(angleRad)
-            val sinA = sin(angleRad)
-            val travelDist = width * 1.8f * p
-            val curX = m.startX * width + travelDist * cosA + tiltX * m.depth
-            val curY = m.startY * height + travelDist * sinA + tiltY * m.depth
-            val length = m.length * density
-            val tailX = curX - length * cosA
-            val tailY = curY - length * sinA
-            val starColor = starTints[0]
-
-            drawLine(
-                brush = Brush.linearGradient(
-                    0f to starColor.copy(alpha = 0.32f),
-                    1f to Color.Transparent,
-                    start = Offset(curX, curY),
-                    end = Offset(tailX, tailY),
-                ),
-                start = Offset(curX, curY),
-                end = Offset(tailX, tailY),
-                strokeWidth = 4.5f * density,
-                cap = StrokeCap.Round,
-            )
-            drawLine(
-                brush = Brush.linearGradient(
-                    0f to starColor.copy(alpha = 0.95f),
-                    1f to Color.Transparent,
-                    start = Offset(curX, curY),
-                    end = Offset(tailX, tailY),
-                ),
-                start = Offset(curX, curY),
-                end = Offset(tailX, tailY),
-                strokeWidth = 1.4f * density,
-                cap = StrokeCap.Round,
-            )
-        }
+    val nebulaCache = remember(isDark, isAmoled, accent, starTints[2]) {
+        NebulaGlowCache(isDark = isDark, isAmoled = isAmoled, accent = accent, warm = starTints[2])
     }
+    Spacer(
+        Modifier.fillMaxSize().drawBehind {
+            val glow = nebulaCache
+            glow.ensure(size)
+            val width = size.width
+            val height = size.height
+            val centerX = width * 0.5f
+            val centerY = height * 0.5f
+            val tiltX = parallax.value.x * 16f * density
+            val tiltY = parallax.value.y * 16f * density
+            val cullMargin = 48f * density
+
+            // Read the animation tick so this draw block is invalidated every frame.
+            step.intValue
+
+            translate(tiltX * 0.6f, tiltY * 0.6f) {
+                drawCircle(brush = glow.brush1, radius = glow.radius1, center = glow.center1)
+            }
+            translate(tiltX * 0.4f, tiltY * 0.4f) {
+                drawCircle(brush = glow.brush2, radius = glow.radius2, center = glow.center2)
+            }
+
+            for (i in 0 until STAR_COUNT) {
+                val z = (1f - stars.progress[i]).coerceAtLeast(0.01f)
+                if (z !in 0.05f..1.5f) continue
+                val perspective = 1f / z
+                val baseX = stars.x[i] * width * 0.5f
+                val baseY = stars.y[i] * height * 0.5f
+                val parallaxStrength = stars.depth[i] * 2.5f * (1f - z.coerceIn(0f, 1f))
+                val finalX = centerX + baseX * perspective + tiltX * parallaxStrength
+                val finalY = centerY + baseY * perspective + tiltY * parallaxStrength
+                if (finalX < -cullMargin || finalX > width + cullMargin || finalY < -cullMargin || finalY > height + cullMargin) continue
+
+                val finalSize = stars.size[i] * density * perspective * 0.45f
+                val fadeIn = if (z > 1.3f) ((1.5f - z) / 0.2f).coerceIn(0f, 1f) else 1f
+                val fadeOut = if (z < 0.15f) (z / 0.15f).coerceIn(0f, 1f) else 1f
+                val distAlpha = when {
+                    z > 0.6f -> ((1f - z) / 0.4f).coerceIn(0f, 1f)
+                    z < 0.3f -> (z / 0.3f).coerceIn(0f, 1f)
+                    else -> 1f
+                }
+                val twinkle = if (z > 0.5f) 0.7f + 0.3f * sin(stars.twinkle[i]) else 1f
+                val alpha = (stars.baseAlpha[i] * distAlpha * fadeIn * fadeOut * twinkle).coerceIn(0f, 1f)
+                val color = starTints[stars.tint[i]]
+                val head = Offset(finalX, finalY)
+
+                if (finalSize > 1.8f) {
+                    drawCircle(color = color, radius = finalSize * 1.8f, center = head, alpha = alpha * 0.20f)
+                }
+                drawCircle(color = color, radius = finalSize, center = head, alpha = alpha)
+            }
+
+            meteors.indices.forEach { slot ->
+                val m = meteors[slot].value ?: return@forEach
+                val p = meteorProgresses[slot].value
+                val angleRad = (m.angle * PI / 180.0).toFloat()
+                val cosA = cos(angleRad)
+                val sinA = sin(angleRad)
+                val travelDist = width * 1.8f * p
+                val curX = m.startX * width + travelDist * cosA + tiltX * m.depth
+                val curY = m.startY * height + travelDist * sinA + tiltY * m.depth
+                val length = m.length * density
+                val tailX = curX - length * cosA
+                val tailY = curY - length * sinA
+                val starColor = starTints[0]
+
+                drawLine(
+                    brush = Brush.linearGradient(
+                        0f to starColor.copy(alpha = 0.32f),
+                        1f to Color.Transparent,
+                        start = Offset(curX, curY),
+                        end = Offset(tailX, tailY),
+                    ),
+                    start = Offset(curX, curY),
+                    end = Offset(tailX, tailY),
+                    strokeWidth = 4.5f * density,
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    brush = Brush.linearGradient(
+                        0f to starColor.copy(alpha = 0.95f),
+                        1f to Color.Transparent,
+                        start = Offset(curX, curY),
+                        end = Offset(tailX, tailY),
+                    ),
+                    start = Offset(curX, curY),
+                    end = Offset(tailX, tailY),
+                    strokeWidth = 1.4f * density,
+                    cap = StrokeCap.Round,
+                )
+            }
+        }
+    )
 }
 
 // --- 2. CIRCLES BACKGROUND ---
@@ -410,8 +459,9 @@ private fun CirclesBackground(
     isDark: Boolean,
     parallax: State<Offset>,
     speedMultiplier: Float,
+    isScrolling: () -> Boolean = { false },
 ) {
-    val time = rememberAnimatedClock(speedMultiplier)
+    val time = rememberAnimatedClock(speedMultiplier, isScrolling)
     Canvas(Modifier.fillMaxSize()) {
         val t = time.value
         val tiltX = parallax.value.x * 18f * density
@@ -441,6 +491,7 @@ private fun ParticlesBackground(
     isDark: Boolean,
     parallax: State<Offset>,
     speedMultiplier: Float,
+    isScrolling: () -> Boolean = { false },
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val particles = remember {
@@ -463,8 +514,11 @@ private fun ParticlesBackground(
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             var lastNanos = 0L
+            var frameIndex = 0
             while (isActive) {
                 withFrameNanos { frameNanos ->
+                    frameIndex++
+                    if (frameIndex and 1 == 0 && isScrolling()) return@withFrameNanos
                     if (lastNanos != 0L && currentSpeed > 0f) {
                         val deltaMs = ((frameNanos - lastNanos) / 1_000_000f).coerceIn(0f, 50f) * currentSpeed
                         val scale = deltaMs / 16.67f
@@ -534,8 +588,9 @@ private fun GridBackground(
     isDark: Boolean,
     parallax: State<Offset>,
     speedMultiplier: Float,
+    isScrolling: () -> Boolean = { false },
 ) {
-    val time = rememberAnimatedClock(speedMultiplier)
+    val time = rememberAnimatedClock(speedMultiplier, isScrolling)
     Canvas(Modifier.fillMaxSize()) {
         val t = time.value
         val tiltX = parallax.value.x * 8f * density
@@ -584,8 +639,9 @@ private fun RingsBackground(
     isDark: Boolean,
     parallax: State<Offset>,
     speedMultiplier: Float,
+    isScrolling: () -> Boolean = { false },
 ) {
-    val time = rememberAnimatedClock(speedMultiplier)
+    val time = rememberAnimatedClock(speedMultiplier, isScrolling)
     Canvas(Modifier.fillMaxSize()) {
         val t = time.value
         val tiltX = parallax.value.x * 16f * density
@@ -620,8 +676,9 @@ private fun MeshBackground(
     isAmoled: Boolean,
     parallax: State<Offset>,
     speedMultiplier: Float,
+    isScrolling: () -> Boolean = { false },
 ) {
-    val time = rememberAnimatedClock(speedMultiplier)
+    val time = rememberAnimatedClock(speedMultiplier, isScrolling)
     Canvas(Modifier.fillMaxSize()) {
         val t = time.value
         val tiltX = parallax.value.x * 20f * density

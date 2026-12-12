@@ -15,13 +15,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -32,6 +35,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import java.net.URI
 import java.text.DecimalFormat
 
@@ -186,10 +191,33 @@ internal fun buildPersonalInstallerMap(apps: List<ManagedApp>): Map<String, Stri
         .filter { it.isPersonal && !it.installer.isNullOrBlank() }
         .associate { it.packageName to it.installer!! }
 
+internal fun buildLearnedInstallerSources(
+    apps: List<ManagedApp>,
+    manualSources: Map<String, String>,
+    personalInstallersByPkg: Map<String, String>,
+): Map<String, SourceOption> {
+    if (manualSources.isEmpty()) return emptyMap()
+    val learned = LinkedHashMap<String, SourceOption>()
+    apps.forEach { app ->
+        if (app.isSystem || isMotorolaSystemApp(app)) return@forEach
+        val installer = app.installer?.takeIf { it.isNotBlank() } ?: personalInstallersByPkg[app.packageName] ?: return@forEach
+        if (installer in PLAY_EQUIVALENT_INSTALLERS) return@forEach
+        val manual = manualSources[app.key] ?: manualSources[app.packageName]
+        if (!manual.isNullOrBlank()) {
+            val parsed = parseAndNormalizeSourceUrl(manual)
+            val option = if (parsed != null) SourceOption(parsed.groupId, parsed.groupLabel)
+            else SourceOption("custom:${manual.trim().lowercase()}", manual.trim())
+            learned[installer] = option
+        }
+    }
+    return learned
+}
+
 internal fun resolveAppSource(
     app: ManagedApp,
     manualSources: Map<String, String> = emptyMap(),
     personalInstallersByPkg: Map<String, String> = emptyMap(),
+    learnedInstallerSources: Map<String, SourceOption> = emptyMap(),
 ): SourceOption {
     val manual = manualSources[app.key] ?: manualSources[app.packageName]
     if (!manual.isNullOrBlank()) {
@@ -204,6 +232,9 @@ internal fun resolveAppSource(
     if (effectiveInstaller in PLAY_EQUIVALENT_INSTALLERS || app.isSystem) {
         return SourceOption(SOURCE_PLAY_STORE, "Play Store")
     }
+    if (effectiveInstaller != null) {
+        learnedInstallerSources[effectiveInstaller]?.let { return it }
+    }
     return SourceOption(SOURCE_UNKNOWN, "Unknown")
 }
 
@@ -212,9 +243,10 @@ internal fun resolveSourceOptions(
     manualSources: Map<String, String> = emptyMap(),
 ): List<SourceOption> {
     val personalInstallers = buildPersonalInstallerMap(apps)
+    val learnedInstallers = buildLearnedInstallerSources(apps, manualSources, personalInstallers)
     val dynamicCustom = LinkedHashMap<String, SourceOption>()
     apps.forEach { app ->
-        val resolved = resolveAppSource(app, manualSources, personalInstallers)
+        val resolved = resolveAppSource(app, manualSources, personalInstallers, learnedInstallers)
         if (resolved.id != SOURCE_PLAY_STORE && resolved.id != SOURCE_UNKNOWN) {
             dynamicCustom[resolved.id] = resolved
         }
@@ -263,6 +295,7 @@ internal fun matchesClassificationFilters(
     manualSources: Map<String, String> = emptyMap(),
     manualPurposes: Map<String, String> = emptyMap(),
     personalInstallersByPkg: Map<String, String> = emptyMap(),
+    learnedInstallerSources: Map<String, SourceOption> = emptyMap(),
 ): Boolean {
     val profileMatch = selectedProfiles.isEmpty() || selectedProfiles.any { profile ->
         when (profile) {
@@ -275,7 +308,7 @@ internal fun matchesClassificationFilters(
     if (!profileMatch) return false
 
     val sourceMatch = selectedSourceIds.isEmpty() ||
-        resolveAppSource(app, manualSources, personalInstallersByPkg).id in selectedSourceIds
+        resolveAppSource(app, manualSources, personalInstallersByPkg, learnedInstallerSources).id in selectedSourceIds
     if (!sourceMatch) return false
 
     if (selectedPurposeKeys.isEmpty()) return true
@@ -305,7 +338,7 @@ internal fun CompactFilterChip(
     active: Boolean,
     sky: Unit,
     height: Dp = 36.dp,
-    shape: RoundedCornerShape = RoundedCornerShape(14.dp),
+    shape: RoundedCornerShape = RoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp),
     onClick: () -> Unit,
 ) {
     GlassSurface(
@@ -460,20 +493,39 @@ internal fun formatStatsCapsule(summary: StorageSummary): String = when {
 internal fun StorageAnalyticsScreen(
     inventory: AppInventory,
     duplicateCounts: Map<String, Int>,
+    usageDisplay: UsageDisplay,
     manualSources: Map<String, String> = emptyMap(),
     manualPurposes: Map<String, String> = emptyMap(),
     refreshing: Boolean,
+    onRefresh: () -> Unit,
     sky: Unit,
     onBack: () -> Unit,
     onAppClick: (ManagedApp) -> Unit,
+    onListScrollStateChanged: (Boolean) -> Unit,
     onRequestUsageAccess: () -> Unit,
+    onClearAllCache: (List<ManagedApp>) -> Unit,
+    onClearAppCache: (ManagedApp) -> Unit,
+    onClearAppStorage: (ManagedApp) -> Unit,
+    onUninstallApp: (ManagedApp) -> Unit,
 ) {
+    val context = LocalContext.current
+    val analyticsListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val currentOnListScrollStateChanged by rememberUpdatedState(onListScrollStateChanged)
+    LaunchedEffect(analyticsListState.isScrollInProgress) {
+        currentOnListScrollStateChanged(analyticsListState.isScrollInProgress)
+    }
+    DisposableEffect(Unit) { onDispose { currentOnListScrollStateChanged(false) } }
     BackHandler(onBack = onBack)
 
     var selectedProfiles by remember { mutableStateOf(emptySet<AnalyticsProfileFilter>()) }
     var selectedSourceIds by remember { mutableStateOf(emptySet<String>()) }
     var selectedPurposeKeys by remember { mutableStateOf(emptySet<String>()) }
     var sortDescending by remember { mutableStateOf(true) }
+    var cacheOverlayOpen by remember { mutableStateOf(false) }
+    var selectedCacheApp by remember { mutableStateOf<ManagedApp?>(null) }
+    LaunchedEffect(inventory.apps) {
+        selectedCacheApp = selectedCacheApp?.let { selected -> inventory.apps.firstOrNull { it.key == selected.key } }
+    }
 
     var profileMenu by remember { mutableStateOf(false) }
     var sourceMenu by remember { mutableStateOf(false) }
@@ -481,6 +533,9 @@ internal fun StorageAnalyticsScreen(
 
     val personalInstallersByPkg = remember(inventory.apps) {
         buildPersonalInstallerMap(inventory.apps)
+    }
+    val learnedInstallerSources = remember(inventory.apps, manualSources, personalInstallersByPkg) {
+        buildLearnedInstallerSources(inventory.apps, manualSources, personalInstallersByPkg)
     }
     val sourceOptions = remember(inventory.apps, manualSources) {
         resolveSourceOptions(inventory.apps, manualSources)
@@ -524,6 +579,7 @@ internal fun StorageAnalyticsScreen(
                     manualSources = manualSources,
                     manualPurposes = manualPurposes,
                     personalInstallersByPkg = personalInstallersByPkg,
+                    learnedInstallerSources = learnedInstallerSources,
                 )
             }
             .toList()
@@ -610,6 +666,18 @@ internal fun StorageAnalyticsScreen(
                     }
                     ToolChip(if (sortDescending) "↓ Size" else "↑ Size", sky) {
                         sortDescending = !sortDescending
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    GlassIconAction(
+                        description = "Refresh storage",
+                        sky = sky,
+                        onClick = { if (!refreshing) onRefresh() },
+                    ) {
+                        RefreshGlyph(
+                            color = Green,
+                            modifier = Modifier.size(width = 34.dp, height = 40.dp),
+                            spinning = refreshing,
+                        )
                     }
                 }
             }
@@ -712,25 +780,29 @@ internal fun StorageAnalyticsScreen(
             }
         }
 
-        if (refreshing) {
-            LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                color = Green,
-            )
-        }
-
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        LazyColumn(
+        val pullState = rememberPullToRefreshState()
+        @OptIn(ExperimentalMaterial3Api::class)
+        PullToRefreshBox(
+            state = pullState,
+            isRefreshing = refreshing,
+            onRefresh = { if (!refreshing) onRefresh() },
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 16.dp, top = 6.dp, end = 16.dp, bottom = 14.dp + navBottom),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            indicator = { PullRefreshMark(pullState, refreshing, sky) },
         ) {
+            LazyColumn(
+                state = analyticsListState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, top = 6.dp, end = 16.dp, bottom = 14.dp + navBottom),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
             item(key = "overview") {
                 StorageOverviewCard(
                     summary = summary,
                     usageAccess = inventory.usageAccess,
                     sky = sky,
                     onRequestUsageAccess = onRequestUsageAccess,
+                    onCacheClick = { cacheOverlayOpen = true },
                 )
             }
 
@@ -782,10 +854,75 @@ internal fun StorageAnalyticsScreen(
                 items(filteredApps, key = { "analytics:${it.key}" }, contentType = { "analytics-row" }) { app ->
                     AnalyticsAppRow(
                         app = app,
+                        usageDisplay = usageDisplay,
                         duplicateCount = duplicateCounts[app.packageName] ?: 1,
                         sky = sky,
                         onClick = { onAppClick(app) },
                     )
+                }
+            }
+        }
+        }
+    }
+
+    val cacheApps = remember(inventory.apps) { inventory.apps.filter { it.storage.cache != null }.sortedByDescending { it.storage.cache ?: 0L } }
+    if (cacheOverlayOpen) {
+        Dialog(onDismissRequest = { cacheOverlayOpen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            ApplyDialogDim()
+            GlassSurface(sky, Modifier.fillMaxWidth(.96f).fillMaxHeight(.92f), RoundedCornerShape(26.dp), surfaceColor = ModalBackground) {
+                Column(Modifier.fillMaxSize().padding(14.dp)) {
+                    GlassSurface(sky, Modifier.fillMaxWidth().weight(1.05f), RoundedCornerShape(20.dp)) {
+                        Row(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("CACHE", color = Green, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+                                Text(formatAnalyticsBytes(cacheApps.sumOf { it.storage.cache ?: 0L }), color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                                Text("Total cache reported for visible apps", color = Muted, fontSize = 10.sp)
+                            }
+                            Text("×", Modifier.clickable { cacheOverlayOpen = false }.padding(8.dp), color = Muted, fontSize = 22.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    CacheOverlayAction("Clear Cache", sky, Modifier.fillMaxWidth()) { onClearAllCache(cacheApps.filter { (it.storage.cache ?: 0L) > 0L }) }
+                    Spacer(Modifier.height(8.dp))
+                    GlassSurface(sky, Modifier.fillMaxWidth().weight(2f), RoundedCornerShape(20.dp)) {
+                        LazyColumn(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            items(cacheApps, key = { "cache:${it.key}" }) { app ->
+                                GlassSurface(sky, Modifier.fillMaxWidth().height(48.dp).clickable { selectedCacheApp = app }, RoundedCornerShape(13.dp)) {
+                                    Row(Modifier.fillMaxSize().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        AppIconShell(app.icon, app.label, size = 30.dp)
+                                        Spacer(Modifier.width(9.dp))
+                                        Text(app.label, Modifier.weight(1f), color = Ink, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(formatAnalyticsBytes(app.storage.cache), color = Green, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    selectedCacheApp?.let { app ->
+        Dialog(onDismissRequest = { selectedCacheApp = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            ApplyDialogDim()
+            GlassSurface(sky, Modifier.fillMaxWidth(.90f), RoundedCornerShape(24.dp), surfaceColor = ModalBackground) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        CacheMetric("Total Data", app.storage.total, sky)
+                        CacheMetric("App Data", app.storage.app, sky)
+                    }
+                    Spacer(Modifier.height(7.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        CacheMetric("User Data", app.storage.data, sky)
+                        CacheMetric("Cache Data", app.storage.cache, sky)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        CacheOverlayAction("Clear Cache", sky, Modifier.weight(1f)) { onClearAppCache(app) }
+                        CacheOverlayAction("Clear Storage", sky, Modifier.weight(1f)) { onClearAppStorage(app) }
+                    }
+                    Spacer(Modifier.height(7.dp))
+                    CacheOverlayAction("Uninstall", sky, Modifier.fillMaxWidth()) { onUninstallApp(app) }
                 }
             }
         }
@@ -798,6 +935,7 @@ private fun StorageOverviewCard(
     usageAccess: Boolean,
     sky: Unit,
     onRequestUsageAccess: () -> Unit,
+    onCacheClick: () -> Unit,
 ) {
     GlassSurface(sky, Modifier.fillMaxWidth(), RoundedCornerShape(20.dp)) {
         Column(Modifier.padding(14.dp)) {
@@ -831,7 +969,7 @@ private fun StorageOverviewCard(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OverviewStatPill("App", formatAnalyticsBytes(summary.appBytes), Modifier.weight(1f))
                     OverviewStatPill("Data", formatAnalyticsBytes(summary.dataBytes), Modifier.weight(1f))
-                    OverviewStatPill("Cache", formatAnalyticsBytes(summary.cacheBytes), Modifier.weight(1f))
+                    OverviewStatPill("Cache", formatAnalyticsBytes(summary.cacheBytes), Modifier.weight(1f), onCacheClick)
                 }
                 if (summary.zeroByteApps > 0 || summary.sharedApkDeduplicated) {
                     Spacer(Modifier.height(6.dp))
@@ -862,9 +1000,9 @@ private fun StorageOverviewCard(
 }
 
 @Composable
-private fun OverviewStatPill(label: String, value: String, modifier: Modifier = Modifier) {
+private fun OverviewStatPill(label: String, value: String, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
     Column(
-        modifier
+        modifier.then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .clip(RoundedCornerShape(12.dp))
             .background(ModalInsetFill)
             .border(0.5.dp, ModalInsetBorder, RoundedCornerShape(12.dp))
@@ -872,6 +1010,32 @@ private fun OverviewStatPill(label: String, value: String, modifier: Modifier = 
     ) {
         Text(label, color = Muted, fontSize = 9.sp)
         Text(value, color = Ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun RowScope.CacheMetric(label: String, bytes: Long?, sky: Unit) {
+    val accent = when (label) {
+        "App Data" -> SecondaryAccent
+        "User Data" -> Color(0xFF88A9FF)
+        "Cache Data" -> Color(0xFFFFB76E)
+        else -> Green
+    }
+    GlassSurface(sky, Modifier.weight(1f).height(74.dp), RoundedCornerShape(14.dp)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 9.dp), verticalArrangement = Arrangement.SpaceBetween) {
+            Box(Modifier.width(28.dp).height(3.dp).clip(CircleShape).background(accent))
+            Text(label, color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Medium)
+            Text(formatAnalyticsBytes(bytes), color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun CacheOverlayAction(label: String, sky: Unit, modifier: Modifier, onClick: () -> Unit) {
+    GlassSurface(sky, modifier.height(42.dp).jellyBounce(scaleDown = .96f, onClick = onClick), RoundedCornerShape(14.dp)) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(label, color = Ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        }
     }
 }
 
@@ -976,6 +1140,7 @@ private fun StorageChartCard(
 @Composable
 private fun AnalyticsAppRow(
     app: ManagedApp,
+    usageDisplay: UsageDisplay,
     duplicateCount: Int,
     sky: Unit,
     onClick: () -> Unit,
@@ -1006,7 +1171,10 @@ private fun AnalyticsAppRow(
                 } else {
                     "${app.profileLabel} · Storage unavailable"
                 }
-                Text(breakdown, color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(breakdown, Modifier.weight(1f), color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    usageDisplayText(app, usageDisplay)?.let { Text(it, color = Green, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                }
             }
             Spacer(Modifier.width(8.dp))
             Text(

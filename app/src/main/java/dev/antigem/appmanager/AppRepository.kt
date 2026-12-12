@@ -15,9 +15,11 @@ import android.os.UserManager
 import android.os.storage.StorageManager
 import android.os.Build
 import android.graphics.Bitmap
+import androidx.compose.runtime.Immutable
 import androidx.core.graphics.drawable.toBitmap
 import java.util.concurrent.TimeUnit
 
+@Immutable
 internal data class ManagedProfile(
     val id: Long,
     val label: String,
@@ -25,6 +27,7 @@ internal data class ManagedProfile(
     val user: UserHandle,
 )
 
+@Immutable
 internal data class StorageBreakdown(
     val app: Long?,
     val data: Long?,
@@ -33,11 +36,13 @@ internal data class StorageBreakdown(
     val total: Long? get() = if (app != null && data != null && cache != null) app + data + cache else null
 }
 
+@Immutable
 internal data class AppPermission(
     val name: String,
     val granted: Boolean,
 )
 
+@Immutable
 internal data class ManagedApp(
     val key: String,
     val packageName: String,
@@ -59,9 +64,14 @@ internal data class ManagedApp(
     val permissions: List<AppPermission>?,
     val lastUsedAt: Long?,
     val foregroundMillis: Long?,
+    val last24Millis: Long?,
+    val last7DaysMillis: Long?,
+    val dailyUsageMillis: List<Long>?,
+    val usedDays: Int?,
     val user: UserHandle,
 )
 
+@Immutable
 internal data class AppInventory(
     val profiles: List<ManagedProfile>,
     val apps: List<ManagedApp>,
@@ -118,6 +128,25 @@ internal object AppRepository {
         val usageByPackage = if (usageAccess) runCatching {
             usageStats.queryAndAggregateUsageStats(start, end).orEmpty()
         }.getOrDefault(emptyMap()) else emptyMap()
+        val dailyUsage = if (usageAccess) runCatching {
+            usageStats.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, end).orEmpty()
+        }.getOrDefault(emptyList()) else emptyList()
+        val recent24Usage = if (usageAccess) runCatching {
+            usageStats.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, end - TimeUnit.HOURS.toMillis(24), end).orEmpty()
+        }.getOrDefault(emptyList()) else emptyList()
+        val recent7Usage = if (usageAccess) runCatching {
+            usageStats.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, end - TimeUnit.DAYS.toMillis(7), end).orEmpty()
+        }.getOrDefault(emptyList()) else emptyList()
+        val last24ByPackage = recent24Usage.groupBy { it.packageName }.mapValues { (_, rows) -> rows.sumOf { it.totalTimeInForeground } }
+        val last7ByPackage = recent7Usage.groupBy { it.packageName }.mapValues { (_, rows) -> rows.sumOf { it.totalTimeInForeground } }
+        val daysByPackage = dailyUsage.asSequence().filter { it.totalTimeInForeground > 0L }
+            .groupBy { it.packageName }.mapValues { (_, rows) -> rows.map { it.lastTimeStamp / TimeUnit.DAYS.toMillis(1) }.distinct().size }
+        val dayLength = TimeUnit.DAYS.toMillis(1)
+        val todayKey = end / dayLength
+        val dailyTotalsByPackage = dailyUsage.filter { it.lastTimeStamp >= end - TimeUnit.DAYS.toMillis(7) }
+            .groupBy { it.packageName }
+            .mapValues { (_, rows) -> rows.groupBy { it.lastTimeStamp / dayLength }.mapValues { (_, dayRows) -> dayRows.sumOf { it.totalTimeInForeground } }
+        }
 
         val apps = profiles.flatMap { profile ->
             val activities = runCatching { launcherApps.getActivityList(null, profile.user) }.getOrDefault(emptyList())
@@ -155,6 +184,10 @@ internal object AppRepository {
                     permissions = permissionList,
                     lastUsedAt = usage?.lastTimeUsed?.takeIf { it > 0 },
                     foregroundMillis = usage?.totalTimeInForeground,
+                    last24Millis = if (usageAccess && isCurrent) last24ByPackage[packageName] ?: 0L else null,
+                    last7DaysMillis = if (usageAccess && isCurrent) last7ByPackage[packageName] ?: 0L else null,
+                    dailyUsageMillis = if (usageAccess && isCurrent) (6L downTo 0L).map { offset -> dailyTotalsByPackage[packageName]?.get(todayKey - offset) ?: 0L } else null,
+                    usedDays = if (usageAccess && isCurrent) daysByPackage[packageName] ?: 0 else null,
                     user = profile.user,
                 )
             }
@@ -163,6 +196,57 @@ internal object AppRepository {
 
         return AppInventory(profiles, apps, usageAccess)
     }
+
+    /** Re-queries only StorageStatsManager for [targets] so cache/storage clears update the UI immediately. */
+    suspend fun refreshStorage(
+        context: Context,
+        inventory: AppInventory,
+        targets: List<ManagedApp>,
+        expectChange: Boolean = false,
+    ): AppInventory {
+        if (!inventory.usageAccess || targets.isEmpty()) return inventory
+        val storageStats = context.getSystemService(StorageStatsManager::class.java) ?: return inventory
+        val targetMap = targets.associateBy { it.key }
+        val updated = HashMap<String, StorageBreakdown>(targetMap.size)
+        for ((key, app) in targetMap) {
+            var latest = queryStorage(storageStats, app.packageName, app.user)
+            if (expectChange && latest != null && latest == app.storage) {
+                // installd can lag slightly behind `pm clear` returning
+                repeat(2) {
+                    kotlinx.coroutines.delay(150)
+                    val retry = queryStorage(storageStats, app.packageName, app.user)
+                    if (retry != null) {
+                        latest = retry
+                        if (retry != app.storage) return@repeat
+                    }
+                }
+            }
+            if (latest != null) updated[key] = latest
+        }
+        if (updated.isEmpty()) return inventory
+        var changed = false
+        val apps = inventory.apps.map { app ->
+            val latest = updated[app.key]
+            if (latest != null && latest != app.storage) {
+                changed = true
+                app.copy(storage = latest)
+            } else {
+                app
+            }
+        }
+        // Reuse the exact same inventory when nothing changed: swapping in an equal-but-new
+        // list forces the whole visible LazyColumn to recompose for no reason.
+        return if (changed) inventory.copy(apps = apps) else inventory
+    }
+
+    private fun queryStorage(
+        storageStats: StorageStatsManager,
+        packageName: String,
+        user: UserHandle,
+    ): StorageBreakdown? = runCatching {
+        storageStats.queryStatsForPackage(StorageManager.UUID_DEFAULT, packageName, user)
+            .let { StorageBreakdown(it.appBytes, it.dataBytes, it.cacheBytes) }
+    }.getOrNull()
 
     private fun packageInfoOrNull(packageManager: PackageManager, packageName: String): PackageInfo? = try {
         val flags = PackageManager.GET_PERMISSIONS

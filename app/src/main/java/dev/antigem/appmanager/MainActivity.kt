@@ -5,12 +5,14 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.app.Activity
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import android.graphics.Color as AndroidColor
 import android.view.Gravity
@@ -26,7 +28,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -37,26 +41,35 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.RoundedCornerShape as ComposeRoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.graphics.Brush
@@ -73,6 +86,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Density
@@ -83,6 +97,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import rikka.shizuku.Shizuku
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -110,7 +125,7 @@ internal enum class AppTheme(
     val lightPage: Color,
     val darkPage: Color,
 ) {
-    AMOLED("AMOLED Black", Color(0xFF00AFAE), Color(0xFF66DCC4), Color(0xFF1E5AA8), Color.Black, Color.Black),
+    AMOLED("Black", Color(0xFF00AFAE), Color(0xFF66DCC4), Color(0xFF1E5AA8), Color(0xFF14161A), Color(0xFF14161A)),
     MORPHE("Morphe Blue", Color(0xFF1E5AA8), Color(0xFF7CB4FF), Color(0xFF00AFAE), Color(0xFFE3ECF8), Color(0xFF0D1420)),
     MINT("Mint", Color(0xFF146A4D), Color(0xFF82D7C0), Color(0xFF2EA88B), Color(0xFFDAEDE8), Color(0xFF101A17)),
     OCEAN("Ocean", Color(0xFF315FA8), Color(0xFF91B9FF), Color(0xFF00B8D4), Color(0xFFDFEAF8), Color(0xFF111722)),
@@ -136,12 +151,27 @@ private val ACCENT_PRESETS = listOf(
     Color(0xFFC8CED8), // Silver
 )
 
+private var cachedCornerRadius = -1
+private var cachedCornerShape = ComposeRoundedCornerShape(24.dp)
+
+private fun AppRoundedCornerShape(@Suppress("UNUSED_PARAMETER") defaultRadius: Dp): RoundedCornerShape {
+    val r = AppSettings.infoCornerRadius.intValue.coerceIn(0, 45)
+    if (r != cachedCornerRadius) {
+        cachedCornerRadius = r
+        cachedCornerShape = ComposeRoundedCornerShape(r.dp)
+    }
+    return cachedCornerShape
+}
+
 internal object AppSettings {
     val darkMode = mutableStateOf(true)
     val theme = mutableStateOf(AppTheme.AMOLED)
     val customAccent = mutableStateOf<Color?>(null)
-    val liquidGlass = mutableStateOf(true)
+    val liquidGlass = mutableStateOf(false)
+    val settingsIconCustom = mutableStateOf(false)
+    val refreshIconCustom = mutableStateOf(false)
     val outlines = mutableStateOf(true)
+    val homeRefreshIcon = mutableStateOf(true)
     val pureBlack = mutableStateOf(false)
     val uiScale = mutableFloatStateOf(1f)
     val randomBackground = mutableStateOf(false)
@@ -154,6 +184,7 @@ internal object AppSettings {
     val glassTransparency = mutableFloatStateOf(0.50f)
     val backgroundBlur = mutableFloatStateOf(0f)
     val glassDepth = mutableFloatStateOf(12f)
+    val infoCornerRadius = mutableIntStateOf(24)
     val glassReflection = mutableFloatStateOf(0.60f)
     val edgeBrightness = mutableFloatStateOf(0.70f)
     val glassTint = mutableFloatStateOf(0.35f)
@@ -195,20 +226,21 @@ internal fun Modifier.jellyBounce(
 
 private val IsAmoled: Boolean get() = AppSettings.theme.value == AppTheme.AMOLED
 internal val IsDarkAppearance: Boolean get() = AppSettings.darkMode.value || IsAmoled
+private val UsePureBlack: Boolean get() = AppSettings.darkMode.value && AppSettings.pureBlack.value
 internal val Ink: Color get() = if (IsDarkAppearance) Color(0xFFE7F0EC) else Color(0xFF18312C)
 internal val Muted: Color get() = if (IsDarkAppearance) Color(0xFF9AAFA7) else Color(0xFF657B75)
 internal val Green: Color
     get() = AppSettings.customAccent.value ?: if (IsDarkAppearance) AppSettings.theme.value.darkAccent else AppSettings.theme.value.lightAccent
 internal val SecondaryAccent: Color get() = AppSettings.theme.value.secondaryAccent
 private val Page: Color get() = when {
-    IsAmoled -> Color.Black
-    AppSettings.darkMode.value && AppSettings.pureBlack.value -> Color.Black
+    UsePureBlack -> Color.Black
+    IsAmoled -> Color(0xFF14161A)
     AppSettings.darkMode.value -> AppSettings.theme.value.darkPage
     else -> AppSettings.theme.value.lightPage
 }
-private val WhiteGlass: Color get() = when { IsAmoled -> Color(0xCC0A0C10); AppSettings.darkMode.value -> AppSettings.theme.value.darkPage.copy(alpha = 0.78f); else -> Color(0xDDFBFFFF) }
+private val WhiteGlass: Color get() = when { UsePureBlack -> Color(0xCC050608); AppSettings.darkMode.value -> AppSettings.theme.value.darkPage.copy(alpha = 0.78f); else -> Color(0xDDFBFFFF) }
 private val Outline: Color get() = if (IsDarkAppearance) Color(0x668EAAA0) else Color(0x99FFFFFF)
-internal val ModalBackground: Color get() = when { IsAmoled -> Color(0xF512161E); AppSettings.darkMode.value -> AppSettings.theme.value.darkPage.copy(alpha = 0.96f); else -> Color(0xF5F5FAF8) }
+internal val ModalBackground: Color get() = when { UsePureBlack -> Color(0xF5090B0E); AppSettings.darkMode.value -> AppSettings.theme.value.darkPage.copy(alpha = 0.96f); else -> Color(0xF5F5FAF8) }
 internal val ModalInsetFill: Color get() = if (IsDarkAppearance) Color.White.copy(alpha = 0.06f) else Color.White.copy(alpha = 0.68f)
 internal val ModalInsetBorder: Color get() = if (IsDarkAppearance) Color.White.copy(alpha = 0.12f) else Color(0xFFD5E2DD)
 
@@ -234,6 +266,17 @@ internal enum class AppFilter(val title: String) {
     LARGE("Over 100 MB"), RECENT_INSTALL("Installed in 30 days"),
     RECENT_UPDATE("Updated in 30 days"), NEVER_USED("Not used in available history"),
     SENSITIVE("Sensitive access granted"), DUPLICATES("Duplicates"),
+}
+
+internal enum class UsageDisplay(val title: String) {
+    OFF("Off"), LAST_24_HOURS("Last 24 hours"), LAST_7_DAYS("Daily totals · 7 days"), TOTAL("Total · days used"),
+}
+
+internal fun usageDisplayText(app: ManagedApp, display: UsageDisplay): String? = when (display) {
+    UsageDisplay.OFF -> null
+    UsageDisplay.LAST_24_HOURS -> "Use · ${app.last24Millis?.let(::formatDuration) ?: "—"}"
+    UsageDisplay.LAST_7_DAYS -> "Use · ${app.last7DaysMillis?.let(::formatDuration) ?: "—"} / 7d"
+    UsageDisplay.TOTAL -> "Use · ${app.foregroundMillis?.let(::formatDuration) ?: "—"} · ${app.usedDays ?: 0} days"
 }
 
 internal val SENSITIVE_PERMISSIONS = setOf(
@@ -292,17 +335,33 @@ class MainActivity : ComponentActivity() {
             .putString("theme", AppTheme.AMOLED.name)
             .putBoolean("amoled_theme_migrated", true)
             .apply()
-        val liquidGlassDefaultApplied = preferences.getBoolean("liquid_glass_v2_default", false)
+        val liquidGlassDefaultApplied = preferences.getBoolean("liquid_glass_v4_default", false)
         if (!liquidGlassDefaultApplied) {
-            AppSettings.liquidGlass.value = true
-            preferences.edit().putBoolean("liquid_glass", true).putBoolean("liquid_glass_v2_default", true).apply()
+            AppSettings.liquidGlass.value = false
+            preferences.edit().putBoolean("liquid_glass", false).putBoolean("liquid_glass_v4_default", true).apply()
         } else {
-            AppSettings.liquidGlass.value = preferences.getBoolean("liquid_glass", true)
+            AppSettings.liquidGlass.value = preferences.getBoolean("liquid_glass", false)
+        }
+        if (!preferences.getBoolean("general_icon_defaults_v1", false)) {
+            AppSettings.settingsIconCustom.value = false
+            AppSettings.refreshIconCustom.value = false
+            preferences.edit().putBoolean("settings_icon_custom", false)
+                .putBoolean("refresh_icon_custom", false)
+                .putBoolean("general_icon_defaults_v1", true).apply()
+        } else {
+            AppSettings.settingsIconCustom.value = preferences.getBoolean("settings_icon_custom", false)
+            AppSettings.refreshIconCustom.value = preferences.getBoolean("refresh_icon_custom", false)
         }
         AppSettings.customAccent.value = preferences.getString("custom_accent", null)
             ?.takeIf { it.isNotBlank() }
             ?.let { hex -> runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrNull() }
         AppSettings.outlines.value = preferences.getBoolean("outlines", true)
+        AppSettings.homeRefreshIcon.value = preferences.getBoolean("home_refresh_icon", true)
+        AppSettings.infoCornerRadius.intValue = preferences.intValue("info_corner_radius", 24).coerceIn(0, 45)
+        if (preferences.all["info_corner_radius"] !is Int) {
+            // Older builds stored this slider as a float; getInt() would crash on launch.
+            preferences.edit().putInt("info_corner_radius", AppSettings.infoCornerRadius.intValue).apply()
+        }
         AppSettings.background.value = runCatching {
             BackgroundType.valueOf(preferences.getString("background_type", BackgroundType.SPACE.name)!!)
         }.getOrDefault(BackgroundType.SPACE)
@@ -311,10 +370,12 @@ class MainActivity : ComponentActivity() {
         if (storedQuality == null) {
             // First run of the Glass Max build: start from the heavy preset instead of flat defaults.
             GlassQuality.HEAVY.applyToSettings()
+            AppSettings.backgroundBlur.floatValue = 0f
+            AppSettings.glassDepth.floatValue = 0f
             preferences.edit()
                 .putFloat("glass_transparency", GlassQuality.HEAVY.transparency)
-                .putFloat("background_blur", GlassQuality.HEAVY.blur)
-                .putFloat("glass_depth", GlassQuality.HEAVY.depth)
+                .putFloat("background_blur", 0f)
+                .putFloat("glass_depth", 0f)
                 .putFloat("glass_reflection", GlassQuality.HEAVY.reflection)
                 .putFloat("edge_brightness", GlassQuality.HEAVY.edge)
                 .putFloat("glass_tint", GlassQuality.HEAVY.tint)
@@ -325,7 +386,7 @@ class MainActivity : ComponentActivity() {
                 .getOrDefault(GlassQuality.HEAVY)
             AppSettings.glassTransparency.floatValue = preferences.getFloat("glass_transparency", 0.50f).coerceIn(0.05f, 0.90f)
             AppSettings.backgroundBlur.floatValue = preferences.getFloat("background_blur", 0f).coerceIn(0f, 24f)
-            AppSettings.glassDepth.floatValue = preferences.getFloat("glass_depth", 12f).coerceIn(0f, 28f)
+            AppSettings.glassDepth.floatValue = 0f
             AppSettings.glassReflection.floatValue = preferences.getFloat("glass_reflection", 0.60f).coerceIn(0f, 1f)
             AppSettings.edgeBrightness.floatValue = preferences.getFloat("edge_brightness", 0.70f).coerceIn(0f, 1f)
             AppSettings.glassTint.floatValue = preferences.getFloat("glass_tint", 0.35f).coerceIn(0f, 1f)
@@ -336,7 +397,7 @@ class MainActivity : ComponentActivity() {
         AppSettings.randomInterval.value = runCatching {
             RandomInterval.valueOf(preferences.getString("random_interval", RandomInterval.DAILY.name)!!)
         }.getOrDefault(RandomInterval.DAILY)
-        val savedRate = preferences.getInt("refresh_rate", 120).coerceIn(60, 120)
+        val savedRate = preferences.intValue("refresh_rate", 120).coerceIn(60, 120)
         AppSettings.refreshRateUserSet.value = preferences.getBoolean("refresh_rate_user_set", false)
         AppSettings.refreshRate.intValue = if (AppSettings.refreshRateUserSet.value) savedRate else highestSupportedRefreshRate()
         if (basicRenderer) {
@@ -514,6 +575,30 @@ class MainActivity : ComponentActivity() {
 @Volatile private var crashRecorderInstalled = false
 @Volatile private var startupPhase = true
 
+/**
+ * Kept in its own composable so the scroll-state read below only recomposes this small
+ * backdrop instead of the whole screen every time a scroll starts or stops.
+ */
+@Composable
+private fun MainBackdrop(
+    type: BackgroundType,
+    listState: LazyListState,
+    analyticsScrolling: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedBackgroundLayer(
+        type = type,
+        accent = Green,
+        secondaryAccent = SecondaryAccent,
+        isDark = IsDarkAppearance,
+        isAmoled = IsAmoled,
+        enableParallax = AppSettings.parallax.value,
+        speedMultiplier = if (analyticsScrolling) 0f else 1f,
+        isScrolling = { listState.isScrollInProgress || analyticsScrolling },
+        modifier = modifier,
+    )
+}
+
 @Composable
 private fun AppManagerScreen(resumeRevision: Int) {
     val context = LocalContext.current
@@ -523,6 +608,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
     var inventory by remember { mutableStateOf(AppInventory(emptyList(), emptyList(), AppRepository.hasUsageAccess(context))) }
     var loading by remember { mutableStateOf(true) }
     var refreshing by remember { mutableStateOf(false) }
+    var privilegedActionBusy by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
     var searchActive by remember { mutableStateOf(false) }
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -535,6 +621,9 @@ private fun AppManagerScreen(resumeRevision: Int) {
         mutableStateOf(
             prefs.getString("sort", null)?.let { runCatching { AppSort.valueOf(it) }.getOrNull() } ?: AppSort.NAME
         )
+    }
+    var usageDisplay by remember {
+        mutableStateOf(prefs.getString("home_usage_display", UsageDisplay.OFF.name)?.let { runCatching { UsageDisplay.valueOf(it) }.getOrNull() } ?: UsageDisplay.OFF)
     }
     var homeProfiles by remember {
         mutableStateOf(
@@ -576,6 +665,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
     val appListState = rememberLazyListState()
     var detailsApp by remember { mutableStateOf<ManagedApp?>(null) }
     var reviewSelection by remember { mutableStateOf(false) }
+    var confirmPrivilegedAction by remember { mutableStateOf<Pair<ManagedApp, PrivilegedAction>?>(null) }
     var compareApps by remember { mutableStateOf<List<ManagedApp>?>(null) }
     var profileMenu by remember { mutableStateOf(false) }
     var sourceMenu by remember { mutableStateOf(false) }
@@ -583,6 +673,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
     var filterSortOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var analyticsOpen by remember { mutableStateOf(false) }
+    var analyticsListScrolling by remember { mutableStateOf(false) }
     var vtScannerOpen by remember { mutableStateOf(false) }
     var vtReports by remember { mutableStateOf(VtCacheStore.loadReports(context)) }
     val vtScanningKeys = remember { mutableStateListOf<String>() }
@@ -590,6 +681,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
     var vtBatchJob by remember { mutableStateOf<Job?>(null) }
     var vtBatchProgress by remember { mutableStateOf<String?>(null) }
     var refreshKey by remember { mutableIntStateOf(0) }
+    val lastFullLoadAt = remember { mutableLongStateOf(0L) }
     val glassEffectsEnabled = LocalLiquidGlassEnabled.current
 
     LaunchedEffect(Unit) { VtScheduler.sync(context) }
@@ -680,10 +772,11 @@ private fun AppManagerScreen(resumeRevision: Int) {
         }
     }
 
-    LaunchedEffect(sort, filter, homeProfiles, homeSources, homePurposes) {
+    LaunchedEffect(sort, filter, homeProfiles, homeSources, homePurposes, usageDisplay) {
         prefs.edit()
             .putString("sort", sort.name)
             .putString("filter", filter.name)
+            .putString("home_usage_display", usageDisplay.name)
             .putStringSet("home_profiles", homeProfiles.map { it.name }.toSet())
             .putStringSet("home_sources", homeSources.toSet())
             .putStringSet("home_purposes", homePurposes.toSet())
@@ -699,6 +792,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
         try {
             val freshInventory = withContext(Dispatchers.IO) { AppRepository.load(context) }
             inventory = freshInventory
+            lastFullLoadAt.longValue = SystemClock.elapsedRealtime()
             manualSources = readManualSources(prefs)
             manualPurposes = readManualPurposes(prefs)
             detailsApp = detailsApp?.let { open -> freshInventory.apps.firstOrNull { it.key == open.key } }
@@ -714,7 +808,23 @@ private fun AppManagerScreen(resumeRevision: Int) {
     LaunchedEffect(resumeRevision) {
         if (resumeRevision > 0) {
             delay(350)
-            refreshKey++
+            if (inventory.apps.isEmpty()) {
+                refreshKey++
+            } else {
+                val usageNow = withContext(Dispatchers.IO) { AppRepository.hasUsageAccess(context) }
+                if (usageNow != inventory.usageAccess) {
+                    refreshKey++
+                } else if (SystemClock.elapsedRealtime() - lastFullLoadAt.longValue > 45_000L) {
+                    // A resume right after launch used to re-query storage for every app and
+                    // swap the whole list out from under the user mid-scroll. Skip that pass
+                    // while the data is still fresh; the refresh button always forces one.
+                    val updated = withContext(Dispatchers.IO) {
+                        AppRepository.refreshStorage(context, inventory, inventory.apps)
+                    }
+                    inventory = updated
+                    detailsApp = detailsApp?.let { open -> updated.apps.firstOrNull { it.key == open.key } }
+                }
+            }
         }
     }
     val usagePermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -777,6 +887,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
         filter,
         sort,
     ) {
+        val learnedInstallerSources = buildLearnedInstallerSources(inventory.apps, manualSources, personalInstallersByPkg)
         inventory.apps.asSequence()
             .filter { app ->
                 matchesClassificationFilters(
@@ -788,6 +899,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
                     manualSources = manualSources,
                     manualPurposes = manualPurposes,
                     personalInstallersByPkg = personalInstallersByPkg,
+                    learnedInstallerSources = learnedInstallerSources,
                 )
             }
             .filter { search.isBlank() || it.label.contains(search, true) || it.packageName.contains(search, true) }
@@ -822,6 +934,96 @@ private fun AppManagerScreen(resumeRevision: Int) {
         val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
         runCatching { context.startActivity(Intent.createChooser(intent, "Share app details")) }
     }
+    val runPrivilegedAction: (PrivilegedAction, List<ManagedApp>) -> Unit = { action, targets ->
+        val backend = prefs.getString("privileged_backend", "adb") ?: "adb"
+        val actionKey = if (action == PrivilegedAction.CACHE_ALL) "cache" else action.name.lowercase()
+        val isEnabled = prefs.getBoolean("${backend}_action_$actionKey", false)
+        if (targets.isEmpty()) {
+            scope.launch { snackbars.showSnackbar("There are no apps available for this action") }
+        } else if (!isEnabled || (backend == "shizuku" && !hasShizukuPermission())) {
+            scope.launch { snackbars.showSnackbar("Enable $backend access for this action in Settings at the bottom of the panel.") }
+            settingsOpen = true
+        } else if (privilegedActionBusy) {
+            scope.launch { snackbars.showSnackbar("Another package action is already running") }
+        } else {
+            scope.launch {
+                privilegedActionBusy = true
+                try {
+                    val scopedTargets = targets.distinctBy { it.key }.filter { it.isPersonal }
+                    if (scopedTargets.isEmpty()) {
+                        snackbars.showSnackbar("Package actions in this prototype are limited to the app's personal profile")
+                        return@launch
+                    }
+                    val userId = (android.os.Process.myUid() / 100000).toString()
+                    val commands = when (action) {
+                        PrivilegedAction.CACHE_ALL -> listOf(listOf("pm", "trim-caches", "1024G"))
+                        else -> scopedTargets.map { app ->
+                            when (action) {
+                                PrivilegedAction.CACHE -> if (backend == "shizuku") listOf("pam-clear-cache", userId, app.packageName)
+                                    else listOf("pm", "clear", "--user", userId, "--cache-only", app.packageName)
+                                PrivilegedAction.STORAGE -> listOf("pm", "clear", "--user", userId, app.packageName)
+                                PrivilegedAction.UNINSTALL -> listOf("pm", "uninstall", "--user", userId, app.packageName)
+                                PrivilegedAction.CACHE_ALL -> error("Bulk cache is handled above")
+                            }
+                        }
+                    }
+                    val results = runCatching {
+                        if (backend == "adb") {
+                            check(WirelessAdb.paired(context)) {
+                                "Set up Wireless ADB in Settings, open Android Wireless debugging, and pair this app first."
+                            }
+                            WirelessAdb.commands(context, commands)
+                        } else {
+                            executeShizukuCommands(context, commands)
+                        }
+                    }
+                    results.onSuccess { output ->
+                        val successes = output.count { it.exitCode == 0 }
+                        if (successes > 0) {
+                            val updatedInventory = when (action) {
+                                PrivilegedAction.UNINSTALL -> {
+                                    val removedKeys = scopedTargets.zip(output)
+                                        .filter { (_, res) -> res.exitCode == 0 }
+                                        .mapTo(HashSet()) { (app, _) -> app.key }
+                                    inventory.copy(apps = inventory.apps.filterNot { it.key in removedKeys })
+                                }
+                                PrivilegedAction.CACHE_ALL -> withContext(Dispatchers.IO) {
+                                    AppRepository.refreshStorage(context, inventory, inventory.apps)
+                                }
+                                PrivilegedAction.CACHE, PrivilegedAction.STORAGE -> {
+                                    val refreshedTargets = if (output.size == scopedTargets.size) {
+                                        scopedTargets.zip(output).filter { (_, res) -> res.exitCode == 0 }.map { it.first }
+                                    } else {
+                                        scopedTargets
+                                    }
+                                    withContext(Dispatchers.IO) {
+                                        AppRepository.refreshStorage(context, inventory, refreshedTargets, expectChange = true)
+                                    }
+                                }
+                            }
+                            inventory = updatedInventory
+                            detailsApp = detailsApp?.let { open -> updatedInventory.apps.firstOrNull { it.key == open.key } }
+                        }
+                        if (successes == output.size) {
+                            snackbars.showSnackbar(when (action) {
+                                PrivilegedAction.CACHE -> "App cache cleared"
+                                PrivilegedAction.CACHE_ALL -> "Android cache cleanup completed"
+                                PrivilegedAction.STORAGE -> "App storage cleared"
+                                PrivilegedAction.UNINSTALL -> "App uninstalled"
+                            })
+                        } else {
+                            val failed = output.firstOrNull { it.exitCode != 0 }?.output?.lineSequence()?.firstOrNull().orEmpty()
+                            snackbars.showSnackbar("Android completed $successes/${output.size}; ${failed.ifBlank { "some operations failed" }}")
+                        }
+                    }.onFailure { error ->
+                        snackbars.showSnackbar(error.message ?: "$backend could not complete the request")
+                    }
+                } finally {
+                    privilegedActionBusy = false
+                }
+            }
+        }
+    }
 
     val dayKey = remember { java.time.LocalDate.now().toEpochDay() }
     val resolvedBackground = if (AppSettings.randomBackground.value) {
@@ -852,13 +1054,10 @@ private fun AppManagerScreen(resumeRevision: Int) {
         val bgModifier = if (Build.VERSION.SDK_INT >= 31 && blurRadius > 0.5f) {
             Modifier.blur(blurRadius.dp)
         } else Modifier
-        AnimatedBackgroundLayer(
+        MainBackdrop(
             type = resolvedBackground,
-            accent = Green,
-            secondaryAccent = SecondaryAccent,
-            isDark = IsDarkAppearance,
-            isAmoled = IsAmoled,
-            enableParallax = AppSettings.parallax.value,
+            listState = appListState,
+            analyticsScrolling = analyticsListScrolling,
             modifier = bgModifier,
         )
 
@@ -866,13 +1065,22 @@ private fun AppManagerScreen(resumeRevision: Int) {
             StorageAnalyticsScreen(
                 inventory = inventory,
                 duplicateCounts = duplicateCounts,
+                usageDisplay = usageDisplay,
                 manualSources = manualSources,
                 manualPurposes = manualPurposes,
                 refreshing = refreshing,
+                onRefresh = { if (!refreshing) refreshKey++ },
                 sky = sky,
                 onBack = { analyticsOpen = false },
                 onAppClick = { detailsApp = it },
+                onListScrollStateChanged = { analyticsListScrolling = it },
                 onRequestUsageAccess = { usagePermissionLauncher.launch(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) },
+                onClearAllCache = {
+                    runPrivilegedAction(PrivilegedAction.CACHE_ALL, it)
+                },
+                onClearAppCache = { runPrivilegedAction(PrivilegedAction.CACHE, listOf(it)) },
+                onClearAppStorage = { confirmPrivilegedAction = it to PrivilegedAction.STORAGE },
+                onUninstallApp = { confirmPrivilegedAction = it to PrivilegedAction.UNINSTALL },
             )
         } else if (vtScannerOpen) {
             VtSecurityScreen(
@@ -899,7 +1107,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
                     if (searchActive) runCatching { searchFocus.requestFocus() }
                 }
                 val headerHeight = 44.dp
-                // 3 independent header controls: SEARCH CAPSULE (flex) | STATISTICS CAPSULE (priority width) | SETTINGS BUBBLE
+                // Flexible search, statistics capsule, optional refresh, and settings.
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -989,23 +1197,40 @@ private fun AppManagerScreen(resumeRevision: Int) {
                         }
                     }
 
-                    // 3. Settings bubble (circular icon-only)
+                    if (AppSettings.homeRefreshIcon.value) {
+                        GlassSurface(
+                            sky = sky,
+                            modifier = Modifier
+                                .size(headerHeight)
+                                .jellyBounce(scaleDown = 0.90f) { if (!refreshing) refreshKey++ },
+                            shape = CircleShapeAsRounded,
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                RefreshGlyph(
+                                    color = Green,
+                                    modifier = Modifier.size(width = 30.dp, height = 36.dp),
+                                    spinning = refreshing,
+                                )
+                            }
+                        }
+                    }
+
                     GlassSurface(
                         sky = sky,
                         modifier = Modifier
                             .size(headerHeight)
-                            .jellyBounce(scaleDown = 0.90f) { settingsOpen = true },
+                            .settingsBubblePress { settingsOpen = true },
                         shape = CircleShapeAsRounded,
                     ) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("⚙", color = Green, fontSize = 19.sp)
+                            SettingsGlyph(Green, Modifier.size(36.dp))
                         }
                     }
                 }
 
                 // Filter & Sort Strip: Profile, Source, Purpose (all matching capsules), unified Filter & Sort, Select, Reset
                 val filterHeight = 36.dp
-                val filterShape = RoundedCornerShape(14.dp)
+                val filterShape = AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp)
                 val anyFilterActive = homeProfiles.isNotEmpty() || homeSources.isNotEmpty() || homePurposes.isNotEmpty() || filter != AppFilter.ALL || search.isNotEmpty()
                 Row(
                     modifier = Modifier
@@ -1149,13 +1374,6 @@ private fun AppManagerScreen(resumeRevision: Int) {
                     }
                 }
 
-            if (refreshing) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    color = Green,
-                )
-            }
-
             when {
                 loading -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Green) }
                 filteredApps.isEmpty() -> Box(Modifier.weight(1f).fillMaxWidth().padding(30.dp), contentAlignment = Alignment.Center) {
@@ -1178,15 +1396,25 @@ private fun AppManagerScreen(resumeRevision: Int) {
                 }
                 else -> {
                     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-                    LazyColumn(
-                        state = appListState,
+                    val pullState = rememberPullToRefreshState()
+                    @OptIn(ExperimentalMaterial3Api::class)
+                    PullToRefreshBox(
+                        state = pullState,
+                        isRefreshing = refreshing,
+                        onRefresh = { if (!refreshing) refreshKey++ },
                         modifier = Modifier.weight(1f).fillMaxWidth(),
-                        contentPadding = PaddingValues(start = 16.dp, top = 6.dp, end = 16.dp, bottom = 14.dp + navBottom),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        indicator = { PullRefreshMark(pullState, refreshing, sky) },
                     ) {
+                        LazyColumn(
+                            state = appListState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(start = 16.dp, top = 6.dp, end = 16.dp, bottom = 14.dp + navBottom),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                         items(filteredApps, key = { it.key }, contentType = { "app-row" }) { app ->
                             AppCard(
                                 app = app,
+                                usageDisplay = usageDisplay,
                                 duplicateCount = duplicateCounts[app.packageName] ?: 1,
                                 neverUsed = isUnused(app, inventory.usageAccess, now),
                                 selected = app.key in selectedKeys,
@@ -1200,11 +1428,12 @@ private fun AppManagerScreen(resumeRevision: Int) {
                             )
                         }
                     }
+                    }
                 }
             }
 
             if (selectionMode && selectedApps.isNotEmpty()) {
-                GlassSurface(sky, Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 14.dp, vertical = 6.dp), RoundedCornerShape(23.dp)) {
+                GlassSurface(sky, Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 14.dp, vertical = 6.dp), AppRoundedCornerShape(23.dp)) {
                     Column(Modifier.padding(10.dp)) {
                         Row(
                             Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, bottom = 7.dp),
@@ -1253,7 +1482,8 @@ private fun AppManagerScreen(resumeRevision: Int) {
         val copies = inventory.apps.filter { it.packageName == app.packageName }
         val currentPurpose = resolveAppPurposeLabel(app, manualPurposes)
         val currentSourceUrl = manualSources[app.key] ?: manualSources[app.packageName]
-        val resolvedSource = resolveAppSource(app, manualSources, personalInstallersByPkg)
+        val learnedInstallerSources = buildLearnedInstallerSources(inventory.apps, manualSources, personalInstallersByPkg)
+        val resolvedSource = resolveAppSource(app, manualSources, personalInstallersByPkg, learnedInstallerSources)
         val existingPurposes = purposeOptions.map { it.label }
         AppDetailsDialog(
             app = app,
@@ -1280,10 +1510,12 @@ private fun AppManagerScreen(resumeRevision: Int) {
             },
             onDismiss = { detailsApp = null },
             onInfo = { openAppInfo(context, app, snackbars, scope) },
-            onCopy = { copyPackages(listOf(app)) },
             onShare = { shareDetails(listOf(app)) },
             onStore = { openStore(context, app, currentSourceUrl) },
             onShareApk = { shareApk(context, app, scope, snackbars) },
+            onClearCache = { runPrivilegedAction(PrivilegedAction.CACHE, listOf(app)) },
+            onClearStorage = { confirmPrivilegedAction = app to PrivilegedAction.STORAGE },
+            onUninstall = { confirmPrivilegedAction = app to PrivilegedAction.UNINSTALL },
             onCompareCopies = if (copies.size >= 2) ({ detailsApp = null; compareApps = copies.take(2) }) else null,
             vtReport = vtReports[app.key],
             vtScanning = app.key in vtScanningKeys,
@@ -1297,10 +1529,27 @@ private fun AppManagerScreen(resumeRevision: Int) {
             sky = sky,
         )
     }
+    confirmPrivilegedAction?.let { (app, action) ->
+        val title = if (action == PrivilegedAction.STORAGE) "Clear app storage?" else "Uninstall app?"
+        val body = if (action == PrivilegedAction.STORAGE) "This removes this app's data and cache for ${app.profileLabel}. The app may lose local files and settings." else "Android will remove ${app.label} for ${app.profileLabel}."
+        AlertDialog(
+            onDismissRequest = { confirmPrivilegedAction = null },
+            title = { Text(title) },
+            text = { Text(body) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmPrivilegedAction = null
+                    runPrivilegedAction(action, listOf(app))
+                }) { Text(if (action == PrivilegedAction.STORAGE) "Clear storage" else "Uninstall") }
+            },
+            dismissButton = { TextButton(onClick = { confirmPrivilegedAction = null }) { Text("Cancel") } },
+        )
+    }
     if (filterSortOpen) {
         FilterSortDialog(
             sort = sort,
             filter = filter,
+            usageDisplay = usageDisplay,
             usageAccess = inventory.usageAccess,
             sky = sky,
             onSortSelected = { sort = it },
@@ -1311,6 +1560,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
                     filter = option
                 }
             },
+            onUsageDisplaySelected = { usageDisplay = it },
             onReset = {
                 sort = AppSort.NAME
                 filter = AppFilter.ALL
@@ -1334,6 +1584,7 @@ private fun AppManagerScreen(resumeRevision: Int) {
     if (settingsOpen) {
         SettingsDialog(
             sky = sky,
+            resumeRevision = resumeRevision,
             inventory = inventory,
             onRefresh = { refreshKey++ },
             onExportCsv = { csvLauncher.launch("pocket-app-inventory.csv") },
@@ -1374,13 +1625,41 @@ internal fun colorToHex(color: Color): String {
     return String.format(Locale.ROOT, "#%08X", argb)
 }
 
+/** Reads a numeric pref regardless of whether an older build stored it as Int, Long or Float. */
+private fun SharedPreferences.intValue(key: String, fallback: Int): Int =
+    (all[key] as? Number)?.toInt() ?: fallback
+
 private fun persistSettings(context: Context) {
-    AppearanceStore.save(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    AppSettings.glassDepth.floatValue = 0f
+    AppearanceStore.save(prefs)
+    prefs.edit().putInt("info_corner_radius", AppSettings.infoCornerRadius.intValue)
+        .putFloat("glass_depth", 0f)
+        .putBoolean("home_refresh_icon", AppSettings.homeRefreshIcon.value)
+        .apply()
+}
+
+private fun requestShizukuPermissionOrSetup(context: Context, onGranted: () -> Unit) {
+    if (runCatching { Shizuku.pingBinder() }.getOrDefault(false)) {
+        val listener = object : Shizuku.OnRequestPermissionResultListener {
+            override fun onRequestPermissionResult(requestCode: Int, grantResult: Int) {
+                Shizuku.removeRequestPermissionResultListener(this)
+                if (requestCode == 418 && grantResult == android.content.pm.PackageManager.PERMISSION_GRANTED) onGranted()
+            }
+        }
+        Shizuku.addRequestPermissionResultListener(listener)
+        runCatching { Shizuku.requestPermission(418) }.onFailure { Shizuku.removeRequestPermissionResultListener(listener) }
+    } else {
+        val intent = context.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+            ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/"))
+        runCatching { context.startActivity(intent) }
+    }
 }
 
 @Composable
 private fun SettingsDialog(
     sky: Unit,
+    resumeRevision: Int,
     inventory: AppInventory,
     onRefresh: () -> Unit,
     onExportCsv: () -> Unit,
@@ -1399,7 +1678,36 @@ private fun SettingsDialog(
     var savePresetOpen by remember { mutableStateOf(false) }
     var aboutOpen by remember { mutableStateOf(false) }
     var presetName by remember { mutableStateOf("") }
+    var liquidTuningExpanded by remember { mutableStateOf(false) }
     val preferences = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    var privilegedBackend by remember(resumeRevision) { mutableStateOf(preferences.getString("privileged_backend", "adb") ?: "adb") }
+    var wirelessAdbOpen by remember { mutableStateOf(false) }
+    var shizukuExpanded by remember { mutableStateOf(false) }
+    var adbPairingCode by remember { mutableStateOf("") }
+    val adbUiState by WirelessAdb.uiState.collectAsState()
+    val adbPaired = adbUiState.pairingSaved
+    val adbPairing = adbUiState.isBusy
+    val adbStatusColor = when (adbUiState.phase) {
+        WirelessAdb.Phase.CONNECTED_READY -> Green
+        WirelessAdb.Phase.PAIRING_FAILED, WirelessAdb.Phase.CONNECTION_FAILED -> Color(0xFFE45C62)
+        else -> Ink
+    }
+    LaunchedEffect(resumeRevision) { WirelessAdb.refreshUiState(context) }
+    LaunchedEffect(adbUiState.phase) {
+        if (adbUiState.phase == WirelessAdb.Phase.CONNECTED_READY ||
+            adbUiState.phase == WirelessAdb.Phase.PAIRING_FAILED ||
+            adbUiState.phase == WirelessAdb.Phase.CONNECTION_FAILED
+        ) adbPairingCode = ""
+    }
+    var useAdbCache by remember(resumeRevision) { mutableStateOf(preferences.getBoolean("adb_action_cache", false)) }
+    var useAdbStorage by remember(resumeRevision) { mutableStateOf(preferences.getBoolean("adb_action_storage", false)) }
+    var useAdbUninstall by remember(resumeRevision) { mutableStateOf(preferences.getBoolean("adb_action_uninstall", false)) }
+    val shizukuGranted = remember(resumeRevision) {
+        hasShizukuPermission()
+    }
+    var useShizukuCache by remember(resumeRevision) { mutableStateOf(preferences.getBoolean("shizuku_action_cache", false)) }
+    var useShizukuStorage by remember(resumeRevision) { mutableStateOf(preferences.getBoolean("shizuku_action_storage", false)) }
+    var useShizukuUninstall by remember(resumeRevision) { mutableStateOf(preferences.getBoolean("shizuku_action_uninstall", false)) }
     var presets by remember { mutableStateOf(AppearanceStore.loadPresets(preferences)) }
     val display = remember {
         if (Build.VERSION.SDK_INT >= 30) (context as? Activity)?.display
@@ -1413,25 +1721,22 @@ private fun SettingsDialog(
     }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         ApplyDialogDim()
-        GlassSurface(sky, Modifier.fillMaxWidth(0.94f).heightIn(max = 760.dp), RoundedCornerShape(26.dp), surfaceColor = ModalBackground) {
+        GlassSurface(sky, Modifier.fillMaxWidth(0.94f).heightIn(max = 760.dp), AppRoundedCornerShape(26.dp), surfaceColor = ModalBackground) {
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Settings & actions", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text("Pocket App Manager configuration", color = Muted, fontSize = 11.sp)
-                    }
-                    Text("×", Modifier.clickable(onClick = onDismiss).padding(5.dp), color = Muted, fontSize = 22.sp)
+                    Text(
+                        "Settings",
+                        color = Ink,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 19.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SpinningSettingsEmblem(color = Green, size = 45.dp)
                 }
                 Spacer(Modifier.height(14.dp))
 
                 // Actions and inventory info
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(ModalInsetFill)
-                        .border(0.75.dp, ModalInsetBorder, RoundedCornerShape(18.dp)),
-                ) {
+                GlassSurface(sky, Modifier.fillMaxWidth(), AppRoundedCornerShape(18.dp)) {
                     Column(Modifier.padding(14.dp)) {
                         Text(
                             "${inventory.apps.size} installed launcher apps · ${inventory.profiles.size} profile${if (inventory.profiles.size == 1) "" else "s"}",
@@ -1446,33 +1751,16 @@ private fun SettingsDialog(
                         )
                         Spacer(Modifier.height(10.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = onRefresh,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            ) {
-                                Text("↻ Refresh", fontSize = 11.sp, maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = { aboutOpen = true },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            ) {
-                                Text("About", fontSize = 11.sp, maxLines = 1)
-                            }
+                            GlassButtonCapsule("↻ Refresh", sky, Modifier.weight(1f), onClick = onRefresh)
+                            GlassButtonCapsule("About", sky, Modifier.weight(1f), onClick = { aboutOpen = true })
                         }
                         if (!inventory.usageAccess) {
                             Spacer(Modifier.height(8.dp))
-                            OutlinedButton(
-                                onClick = onRequestUsageAccess,
-                                modifier = Modifier.fillMaxWidth(),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Text("Allow Usage access (size & activity stats) ›", fontSize = 11.sp, color = Green)
-                            }
+                            GlassButtonCapsule("Allow Usage access (size & activity stats) ›", sky, Modifier.fillMaxWidth(), textColor = Green, onClick = onRequestUsageAccess)
                         }
                     }
                 }
+                Spacer(Modifier.height(8.dp))
                 VtSettingsSection(
                     sky = sky,
                     onOpenScanner = {
@@ -1483,6 +1771,30 @@ private fun SettingsDialog(
                 )
                 Spacer(Modifier.height(14.dp))
 
+                GlassSurface(sky, Modifier.fillMaxWidth(), AppRoundedCornerShape(16.dp)) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                        Text("Refresh rate", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(4.dp))
+                        RateSelectionCapsule(
+                            selected = AppSettings.refreshRate.intValue,
+                            rates = listOf(60, 90, 120),
+                            supported = supportedRates,
+                            onSelected = onRefreshRateChanged,
+                        )
+                        /*Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            listOf(60, 90, 120).forEach { rate ->
+                                FilterChip(
+                                    selected = AppSettings.refreshRate.intValue == rate,
+                                    onClick = { onRefreshRateChanged(rate) },
+                                    label = { Text("${rate} Hz", fontSize = 10.sp) },
+                                    modifier = Modifier.weight(1f),
+                                    enabled = Build.VERSION.SDK_INT >= 34 || supportedRates.any { abs(it - rate) <= 1 },
+                                )
+                            }
+                        }*/
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 SettingsSwitchRow("Dark mode", "Use a darker background and surfaces", AppSettings.darkMode.value) {
                     AppSettings.darkMode.value = it
                     if (!it && AppSettings.theme.value == AppTheme.AMOLED) AppSettings.theme.value = AppTheme.MORPHE
@@ -1490,18 +1802,20 @@ private fun SettingsDialog(
                 }
                 if (IsDarkAppearance) {
                     Spacer(Modifier.height(8.dp))
-                    SettingsSwitchRow("Pure black", "Force true black on dark themes (OLED battery saving)", AppSettings.pureBlack.value) {
+                    SettingsSwitchRow("AMOLED black", "Force true #000000 black on dark themes (OLED battery saving)", AppSettings.pureBlack.value) {
                         AppSettings.pureBlack.value = it
                         onSettingChanged()
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 Box {
-                    OutlinedButton(onClick = { themeMenu = true }, modifier = Modifier.fillMaxWidth()) {
-                        Box(Modifier.size(14.dp).background(if (IsDarkAppearance) AppSettings.theme.value.darkAccent else AppSettings.theme.value.lightAccent, CircleShape))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Color theme · ${AppSettings.theme.value.label}", modifier = Modifier.weight(1f), color = Ink)
-                        Text("▾", color = Muted)
+                    GlassSurface(sky, Modifier.fillMaxWidth().height(48.dp).jellyBounce(onClick = { themeMenu = true }), AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp)) {
+                        Row(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(14.dp).background(if (IsDarkAppearance) AppSettings.theme.value.darkAccent else AppSettings.theme.value.lightAccent, CircleShape))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Color theme · ${AppSettings.theme.value.label}", modifier = Modifier.weight(1f), color = Ink)
+                            Text("▾", color = Muted)
+                        }
                     }
                     GlassDropdownMenu(expanded = themeMenu, onDismissRequest = { themeMenu = false }) {
                         AppTheme.entries.forEach { theme ->
@@ -1524,8 +1838,9 @@ private fun SettingsDialog(
                 Text("Accent color override", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Text("Optional custom accent on top of any theme (including AMOLED).", color = Muted, fontSize = 10.sp)
                 Spacer(Modifier.height(6.dp))
+                GlassSurface(sky, Modifier.fillMaxWidth().height(52.dp), AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp)) {
                 Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    Modifier.fillMaxSize().padding(horizontal = 12.dp).horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1555,11 +1870,14 @@ private fun SettingsDialog(
                         )
                     }
                 }
+                }
                 Spacer(Modifier.height(10.dp))
                 Box {
-                    OutlinedButton(onClick = { bgMenu = true }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Background · ${AppSettings.background.value.label}", modifier = Modifier.weight(1f), color = Ink)
-                        Text("▾", color = Muted)
+                    GlassSurface(sky, Modifier.fillMaxWidth().height(48.dp).jellyBounce(onClick = { bgMenu = true }), AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp)) {
+                        Row(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Background · ${AppSettings.background.value.label}", modifier = Modifier.weight(1f), color = Ink)
+                            Text("▾", color = Muted)
+                        }
                     }
                     GlassDropdownMenu(expanded = bgMenu, onDismissRequest = { bgMenu = false }) {
                         BackgroundType.entries.forEach { bg ->
@@ -1598,11 +1916,25 @@ private fun SettingsDialog(
                     onSettingChanged()
                 }
                 Spacer(Modifier.height(8.dp))
-                SettingsSwitchRow("Liquid Glass style", "Translucent tinted surfaces and specular edge highlights", AppSettings.liquidGlass.value) {
+                SettingsSwitchRow("Liquid Glass", "", AppSettings.liquidGlass.value) {
                     AppSettings.liquidGlass.value = it
                     onSettingChanged()
                 }
-                if (AppSettings.liquidGlass.value) {
+                Spacer(Modifier.height(5.dp))
+                GlassSurface(
+                    sky,
+                    Modifier.fillMaxWidth().height(42.dp).jellyBounce(scaleDown = 0.97f) {
+                        liquidTuningExpanded = !liquidTuningExpanded
+                    },
+                    AppRoundedCornerShape(22.dp),
+                ) {
+                    Row(Modifier.fillMaxSize().padding(horizontal = 13.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Customize Liquid Glass", Modifier.weight(1f), color = Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(if (liquidTuningExpanded) "▴" else "▾", color = Green, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                AnimatedVisibility(visible = liquidTuningExpanded) {
+                    Column {
                     Spacer(Modifier.height(10.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("Liquid glass tuning", color = Green, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
@@ -1614,7 +1946,7 @@ private fun SettingsDialog(
                             modifier = Modifier.clickable {
                                 AppSettings.glassTransparency.floatValue = 0.50f
                                 AppSettings.backgroundBlur.floatValue = 0f
-                                AppSettings.glassDepth.floatValue = 12f
+                                AppSettings.glassDepth.floatValue = 0f
                                 AppSettings.glassReflection.floatValue = 0.60f
                                 AppSettings.edgeBrightness.floatValue = 0.70f
                                 AppSettings.glassTint.floatValue = 0.35f
@@ -1629,9 +1961,9 @@ private fun SettingsDialog(
                         Modifier
                             .fillMaxWidth()
                             .height(92.dp)
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(AppRoundedCornerShape(18.dp))
                             .background(Page)
-                            .border(0.75.dp, Outline.copy(alpha = 0.35f), RoundedCornerShape(18.dp)),
+                            .border(0.75.dp, Outline.copy(alpha = 0.35f), AppRoundedCornerShape(18.dp)),
                         contentAlignment = Alignment.Center,
                     ) {
                         val accentColor = Green
@@ -1673,9 +2005,9 @@ private fun SettingsDialog(
                                 drawCircle(dotColor.copy(alpha = 0.85f), radius = r * density, center = Offset(size.width * pos.x, size.height * pos.y))
                             }
                         }
-                        GlassSurface(sky, Modifier.fillMaxWidth(0.84f), RoundedCornerShape(16.dp)) {
+                        GlassSurface(sky, Modifier.fillMaxWidth(0.84f), AppRoundedCornerShape(16.dp)) {
                             Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(28.dp).clip(RoundedCornerShape(9.dp)).background(Green.copy(alpha = 0.22f)), contentAlignment = Alignment.Center) {
+                                Box(Modifier.size(28.dp).clip(AppRoundedCornerShape(9.dp)).background(Green.copy(alpha = 0.22f)), contentAlignment = Alignment.Center) {
                                     Text("◇", color = Green, fontSize = 14.sp)
                                 }
                                 Spacer(Modifier.width(10.dp))
@@ -1708,57 +2040,54 @@ private fun SettingsDialog(
                     )
                     SettingsSliderRow(
                         title = "Transparency",
-                        valueLabel = "${(AppSettings.glassTransparency.floatValue * 100).roundToInt()}%",
+                        valueLabel = { "${(it * 100).roundToInt()}%" },
                         value = AppSettings.glassTransparency.floatValue,
                         range = 0.05f..0.90f,
+                        debounceMillis = 250,
                     ) {
                         AppSettings.glassTransparency.floatValue = it
                         onSettingChanged()
                     }
                     SettingsSliderRow(
                         title = "Background Blur",
-                        valueLabel = "${AppSettings.backgroundBlur.floatValue.roundToInt()} dp",
+                        valueLabel = { "${it.roundToInt()} dp" },
                         value = AppSettings.backgroundBlur.floatValue,
                         range = 0f..24f,
+                        debounceMillis = 250,
                     ) {
                         AppSettings.backgroundBlur.floatValue = it
                         onSettingChanged()
                     }
                     SettingsSliderRow(
-                        title = "Depth (Float)",
-                        valueLabel = "${AppSettings.glassDepth.floatValue.roundToInt()} dp",
-                        value = AppSettings.glassDepth.floatValue,
-                        range = 0f..28f,
-                    ) {
-                        AppSettings.glassDepth.floatValue = it
-                        onSettingChanged()
-                    }
-                    SettingsSliderRow(
                         title = "Reflection (Gloss)",
-                        valueLabel = "${(AppSettings.glassReflection.floatValue * 100).roundToInt()}%",
+                        valueLabel = { "${(it * 100).roundToInt()}%" },
                         value = AppSettings.glassReflection.floatValue,
                         range = 0f..1f,
+                        debounceMillis = 250,
                     ) {
                         AppSettings.glassReflection.floatValue = it
                         onSettingChanged()
                     }
                     SettingsSliderRow(
                         title = "Edge Brightness",
-                        valueLabel = "${(AppSettings.edgeBrightness.floatValue * 100).roundToInt()}%",
+                        valueLabel = { "${(it * 100).roundToInt()}%" },
                         value = AppSettings.edgeBrightness.floatValue,
                         range = 0f..1f,
+                        debounceMillis = 250,
                     ) {
                         AppSettings.edgeBrightness.floatValue = it
                         onSettingChanged()
                     }
                     SettingsSliderRow(
                         title = "Glass Tint",
-                        valueLabel = "${(AppSettings.glassTint.floatValue * 100).roundToInt()}%",
+                        valueLabel = { "${(it * 100).roundToInt()}%" },
                         value = AppSettings.glassTint.floatValue,
                         range = 0f..1f,
+                        debounceMillis = 250,
                     ) {
                         AppSettings.glassTint.floatValue = it
                         onSettingChanged()
+                    }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1766,14 +2095,40 @@ private fun SettingsDialog(
                     AppSettings.outlines.value = it
                     onSettingChanged()
                 }
+                Spacer(Modifier.height(8.dp))
+                SettingsSwitchRow("Home refresh icon", "Show the refresh button beside the Home settings icon", AppSettings.homeRefreshIcon.value) {
+                    AppSettings.homeRefreshIcon.value = it
+                    onSettingChanged()
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconStyleCapsule(sky, AppSettings.settingsIconCustom.value, {
+                        AppSettings.settingsIconCustom.value = it
+                        onSettingChanged()
+                    }, settings = true, modifier = Modifier.weight(1f))
+                    IconStyleCapsule(sky, AppSettings.refreshIconCustom.value, {
+                        AppSettings.refreshIconCustom.value = it
+                        onSettingChanged()
+                    }, settings = false, modifier = Modifier.weight(1f))
+                }
                 Spacer(Modifier.height(10.dp))
                 SettingsSliderRow(
                     title = "Text size",
-                    valueLabel = "${(AppSettings.uiScale.floatValue * 100).roundToInt()}%",
+                    valueLabel = { "${(it * 100).roundToInt()}%" },
                     value = AppSettings.uiScale.floatValue,
                     range = 0.85f..1.15f,
                 ) {
                     AppSettings.uiScale.floatValue = it
+                    onSettingChanged()
+                }
+                Spacer(Modifier.height(8.dp))
+                SettingsSliderRow(
+                    title = "Corner Radius",
+                    valueLabel = { "${it.roundToInt().coerceIn(0, 45)} dp" },
+                    value = AppSettings.infoCornerRadius.intValue.toFloat(),
+                    range = 0f..45f,
+                ) {
+                    AppSettings.infoCornerRadius.intValue = it.roundToInt().coerceIn(0, 45)
                     onSettingChanged()
                 }
                 Spacer(Modifier.height(10.dp))
@@ -1812,39 +2167,177 @@ private fun SettingsDialog(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                Text("Display refresh rate", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                Text("Requests a matching display mode at current resolution; Android has final control.", color = Muted, fontSize = 10.sp)
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(60, 90, 120).forEach { rate ->
-                        FilterChip(
-                            selected = AppSettings.refreshRate.intValue == rate,
-                            onClick = { onRefreshRateChanged(rate) },
-                            label = { Text("${rate} Hz") },
-                            modifier = Modifier.weight(1f),
-                            enabled = Build.VERSION.SDK_INT >= 34 || supportedRates.any { abs(it - rate) <= 1 },
-                        )
+                GlassSurface(
+                    sky,
+                    Modifier.fillMaxWidth().clickable { wirelessAdbOpen = true },
+                    AppRoundedCornerShape(18.dp),
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Wireless debugging", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                when {
+                                    adbUiState.phase == WirelessAdb.Phase.CONNECTED_READY -> "Connected · ADB session verified"
+                                    adbPaired -> "Paired · connection available to test"
+                                    else -> "Set up direct ADB access"
+                                },
+                                color = Muted,
+                                fontSize = 10.sp,
+                            )
+                        }
+                        Text("${if (adbPaired) "Paired" else "Set up"}  ›", color = Green, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
-                Text(
-                    "Active: ${activeRate?.let { "$it Hz" } ?: "—"} · Modes: ${supportedRates.sorted().joinToString(" · ") { "$it Hz" }.ifBlank { "not reported" }}",
-                    Modifier.padding(top = 3.dp), color = Muted, fontSize = 9.sp,
-                )
+                if (wirelessAdbOpen) {
+                    Dialog(onDismissRequest = { wirelessAdbOpen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+                        ApplyDialogDim()
+                        GlassSurface(sky, Modifier.fillMaxWidth(.92f), AppRoundedCornerShape(24.dp), surfaceColor = ModalBackground) {
+                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Wireless debugging", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                                        Text("Pair once. Android's ports are discovered automatically.", color = Muted, fontSize = 10.sp)
+                                    }
+                                    Text("×", Modifier.clickable { wirelessAdbOpen = false }.padding(5.dp), color = Muted, fontSize = 22.sp)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf("adb" to "Wireless ADB", "shizuku" to "Shizuku").forEach { (value, label) ->
+                                        FilterChip(
+                                            selected = privilegedBackend == value,
+                                            onClick = {
+                                                privilegedBackend = value
+                                                preferences.edit().putString("privileged_backend", value).apply()
+                                            },
+                                            label = { Text(label, fontSize = 10.sp) },
+                                        )
+                                    }
+                                }
+                                Text("Use split screen to keep Android’s “Pair device with pairing code” dialog open beside this app. Enter its six-digit code here; the pairing port is discovered automatically.", color = Muted, fontSize = 11.sp)
+                                OutlinedTextField(
+                                    value = adbPairingCode,
+                                    onValueChange = { value -> adbPairingCode = value.filter(Char::isDigit).take(6) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("Six-digit pairing code") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                )
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    GlassButtonCapsule(
+                                        label = "Open Android settings",
+                                        sky = sky,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            runCatching { context.startActivity(WirelessAdb.developerOptionsIntent()) }
+                                                .onFailure { android.widget.Toast.makeText(context, it.localizedMessage ?: "Android Developer options could not be opened", android.widget.Toast.LENGTH_SHORT).show() }
+                                        },
+                                    )
+                                    GlassButtonCapsule(
+                                        label = if (adbUiState.phase == WirelessAdb.Phase.PAIRING) "Pairing…" else "Pair",
+                                        sky = sky,
+                                        modifier = Modifier.weight(1f),
+                                        enabled = !adbPairing && adbPairingCode.length == 6,
+                                        onClick = {
+                                            val code = adbPairingCode
+                                            WirelessAdb.startPairing(context, code)
+                                        },
+                                    )
+                                }
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(adbUiState.message, Modifier.weight(1f), color = adbStatusColor, fontSize = 11.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                    GlassButtonCapsule(
+                                        label = "Test connection",
+                                        sky = sky,
+                                        enabled = adbPaired && !adbPairing,
+                                        onClick = { WirelessAdb.startConnectionTest(context) },
+                                    )
+                                }
+                                SettingsSwitchRow("Clear cache with ADB", "Use Android package manager over direct ADB", useAdbCache) { enabled ->
+                                    useAdbCache = enabled
+                                    preferences.edit().putBoolean("adb_action_cache", enabled).apply()
+                                }
+                                SettingsSwitchRow("Clear storage with ADB", "Clear package data after confirmation", useAdbStorage) { enabled ->
+                                    useAdbStorage = enabled
+                                    preferences.edit().putBoolean("adb_action_storage", enabled).apply()
+                                }
+                                SettingsSwitchRow("Uninstall with ADB", "Uninstall after confirmation", useAdbUninstall) { enabled ->
+                                    useAdbUninstall = enabled
+                                    preferences.edit().putBoolean("adb_action_uninstall", enabled).apply()
+                                }
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
-                TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) { Text("Done") }
+                GlassSurface(sky, Modifier.fillMaxWidth().clickable { shizukuExpanded = !shizukuExpanded }, AppRoundedCornerShape(18.dp), surfaceColor = ModalBackground) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Shizuku", Modifier.weight(1f), color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(if (shizukuExpanded) "▴" else "▾", color = Green, fontSize = 16.sp)
+                        }
+                        if (shizukuExpanded) {
+                        Text(
+                            if (shizukuGranted) "Authorized. Select Shizuku above to use it for cache, storage, or uninstall."
+                            else "Optional shell access. Start Shizuku with Wireless debugging, then grant this app access.",
+                            color = Muted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (!shizukuGranted && runCatching { Shizuku.pingBinder() }.getOrDefault(false)) {
+                                GlassButtonCapsule("Grant access", sky, onClick = { runCatching { Shizuku.requestPermission(418) } })
+                            }
+                            GlassButtonCapsule(label = if (shizukuGranted) "Open Shizuku" else "Set up Shizuku", sky = sky, onClick = {
+                                val intent = context.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                                    ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/"))
+                                runCatching { context.startActivity(intent) }
+                            })
+                        }
+                        SettingsSwitchRow("Clear cache", "Per-app cache clear and Android cache trim", useShizukuCache && shizukuGranted) { enabled ->
+                            if (!shizukuGranted && enabled) requestShizukuPermissionOrSetup(context) {
+                                useShizukuCache = true
+                                preferences.edit().putBoolean("shizuku_action_cache", true).apply()
+                            }
+                            else { useShizukuCache = enabled; preferences.edit().putBoolean("shizuku_action_cache", enabled).apply() }
+                        }
+                        SettingsSwitchRow("Clear storage", "Run package data clear after confirmation", useShizukuStorage && shizukuGranted) { enabled ->
+                            if (!shizukuGranted && enabled) requestShizukuPermissionOrSetup(context) {
+                                useShizukuStorage = true
+                                preferences.edit().putBoolean("shizuku_action_storage", true).apply()
+                            }
+                            else { useShizukuStorage = enabled; preferences.edit().putBoolean("shizuku_action_storage", enabled).apply() }
+                        }
+                        SettingsSwitchRow("Uninstall apps", "Run package uninstall after confirmation", useShizukuUninstall && shizukuGranted) { enabled ->
+                            if (!shizukuGranted && enabled) requestShizukuPermissionOrSetup(context) {
+                                useShizukuUninstall = true
+                                preferences.edit().putBoolean("shizuku_action_uninstall", true).apply()
+                            }
+                            else { useShizukuUninstall = enabled; preferences.edit().putBoolean("shizuku_action_uninstall", enabled).apply() }
+                        }
+                        Text("Android does not show a separate system confirmation for each shell command. The app confirms storage clearing and uninstall before running them.", color = Muted, fontSize = 9.sp, modifier = Modifier.padding(top = 4.dp))
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("𝐼.𝐶.𝑆", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    GlassButtonCapsule("Done", sky, onClick = onDismiss)
+                }
             }
         }
         if (aboutOpen) {
             Dialog(onDismissRequest = { aboutOpen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
                 ApplyDialogDim()
-                GlassSurface(sky, Modifier.fillMaxWidth(0.90f), RoundedCornerShape(24.dp), surfaceColor = ModalBackground) {
+                GlassSurface(sky, Modifier.fillMaxWidth(0.90f), AppRoundedCornerShape(24.dp), surfaceColor = ModalBackground) {
                     Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("About", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
                             Text("×", Modifier.clickable { aboutOpen = false }.padding(5.dp), color = Muted, fontSize = 22.sp)
                         }
                         DetailLine("App name", "Pocket App Manager")
-                        DetailLine("Version", "2.1.0 (14)")
+                        DetailLine("Version", remember {
+                            context.packageManager.getPackageInfo(context.packageName, 0).let { info ->
+                                val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+                                "${info.versionName} ($code)"
+                            }
+                        })
                         DetailLine("Package", context.packageName)
                         DetailLine("SDK", "Target 35 · Min 26")
                         DetailLine("Inventory", "${inventory.apps.size} apps · ${inventory.profiles.size} profile${if (inventory.profiles.size == 1) "" else "s"}")
@@ -1921,21 +2414,107 @@ private fun SettingsDialog(
 }
 
 @Composable
+private fun RateSelectionCapsule(
+    selected: Int,
+    rates: List<Int>,
+    supported: Set<Int>,
+    onSelected: (Int) -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth().height(48.dp)) {
+        val segmentWidth = maxWidth / rates.size
+        val index = rates.indexOf(selected).coerceAtLeast(0)
+        val offset by animateDpAsState(segmentWidth * index.toFloat(), spring(dampingRatio = 0.82f, stiffness = 1000f), label = "refreshRatePill")
+        GlassSurface(Unit, Modifier.matchParentSize(), AppRoundedCornerShape(24.dp)) {}
+        Box(Modifier.offset(offset + 4.dp, 4.dp).width(segmentWidth - 8.dp).height(40.dp)
+            .clip(AppRoundedCornerShape(20.dp))
+            .background(if (IsDarkAppearance) Color.White.copy(alpha = .10f) else Color.White.copy(alpha = .58f))
+            .border(.7.dp, Outline.copy(alpha = .55f), AppRoundedCornerShape(20.dp)))
+        Row(Modifier.fillMaxSize().padding(4.dp)) {
+            rates.forEach { rate ->
+                val enabled = Build.VERSION.SDK_INT >= 34 || supported.any { abs(it - rate) <= 1 }
+                Box(Modifier.weight(1f).fillMaxHeight().clip(AppRoundedCornerShape(20.dp)).clickable(enabled = enabled) { onSelected(rate) }, contentAlignment = Alignment.Center) {
+                    Text("$rate Hz", color = if (enabled) Ink else Muted.copy(alpha = .55f), fontSize = 10.sp, fontWeight = if (rate == selected) FontWeight.Bold else FontWeight.Medium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IconStyleCapsule(
+    sky: Unit,
+    customSelected: Boolean,
+    onSelected: (Boolean) -> Unit,
+    settings: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val description = if (settings) "Settings icon style" else "Refresh icon style"
+    BoxWithConstraints(modifier.semantics { contentDescription = description }) {
+        val segmentWidth = maxWidth / 2
+        val pillOffset by animateDpAsState(
+            targetValue = if (customSelected) segmentWidth else 0.dp,
+            animationSpec = spring(dampingRatio = 0.82f, stiffness = 1000f),
+            label = "iconStylePill",
+        )
+        Box(Modifier.fillMaxWidth().height(48.dp)) {
+            GlassSurface(sky, Modifier.matchParentSize(), AppRoundedCornerShape(24.dp)) {}
+            Box(
+                Modifier.align(Alignment.CenterStart).padding(start = 4.dp).offset(x = pillOffset)
+                    .width(segmentWidth - 8.dp).height(40.dp).clip(AppRoundedCornerShape(20.dp))
+                    .background(if (IsDarkAppearance) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.58f))
+                    .border(0.7.dp, Outline.copy(alpha = 0.55f), AppRoundedCornerShape(20.dp)),
+            )
+            Row(Modifier.fillMaxSize().padding(4.dp)) {
+                listOf(false, true).forEach { custom ->
+                    Box(
+                        Modifier.weight(1f).fillMaxHeight().clip(AppRoundedCornerShape(20.dp))
+                            .clickable { onSelected(custom) }.padding(horizontal = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (settings) SettingsGlyph(Green, Modifier.size(23.dp), custom = custom)
+                        else RefreshGlyph(Green, Modifier.size(23.dp), custom = custom)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingsSliderRow(
     title: String,
-    valueLabel: String,
+    valueLabel: (Float) -> String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    debounceMillis: Long = 0,
     onValueChange: (Float) -> Unit,
 ) {
+    var sliderValue by remember(value) { mutableFloatStateOf(value) }
+    var dragging by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf(false) }
+    LaunchedEffect(value) { if (!dragging) sliderValue = value }
+    LaunchedEffect(sliderValue, dragging, pending) {
+        if (debounceMillis > 0 && pending) {
+            delay(debounceMillis)
+            onValueChange(sliderValue)
+            pending = false
+        }
+    }
     Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(title, color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Text(valueLabel, color = Green, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text(valueLabel(sliderValue), color = Green, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         }
         Slider(
-            value = value,
-            onValueChange = onValueChange,
+            value = sliderValue,
+            onValueChange = { next ->
+                sliderValue = next
+                if (debounceMillis > 0) {
+                    dragging = true
+                    pending = true
+                } else onValueChange(next)
+            },
+            onValueChangeFinished = { if (debounceMillis > 0) dragging = false },
             valueRange = range,
             colors = SliderDefaults.colors(
                 thumbColor = Green,
@@ -1951,7 +2530,7 @@ private fun SettingsSwitchRow(title: String, subtitle: String, checked: Boolean,
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, color = Muted, fontSize = 10.sp)
+            if (subtitle.isNotBlank()) Text(subtitle, color = Muted, fontSize = 10.sp)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
@@ -1961,7 +2540,7 @@ private fun SettingsSwitchRow(title: String, subtitle: String, checked: Boolean,
 internal fun GlassSurface(
     sky: Unit,
     modifier: Modifier = Modifier,
-    shape: RoundedCornerShape = RoundedCornerShape(20.dp),
+    shape: RoundedCornerShape = AppRoundedCornerShape(20.dp),
     surfaceColor: Color = Color.Transparent,
     elevation: Dp = 12.dp,
     content: @Composable BoxScope.() -> Unit,
@@ -1978,14 +2557,14 @@ internal fun GlassSurface(
     val depthValue = if (liquidGlassEnabled) traits.depth.coerceIn(0f, 28f) else 0f
 
     val surfaceBackground = when {
-        isModal && IsAmoled -> {
-            val base = Color(0xFF10141C)
+        isModal && UsePureBlack -> {
+            val base = Color(0xFF07090D)
             Modifier.background(
                 Brush.verticalGradient(
                     listOf(
-                        Color.White.copy(alpha = 0.08f).compositeOver(base).copy(alpha = 0.96f),
-                        Green.copy(alpha = 0.10f * tintFactor + 0.02f).compositeOver(base).copy(alpha = 0.96f),
-                        Color(0xFF0A0D13).copy(alpha = 0.97f),
+                        Color.White.copy(alpha = 0.06f).compositeOver(base).copy(alpha = 0.96f),
+                        Green.copy(alpha = 0.04f * tintFactor).compositeOver(base).copy(alpha = 0.97f),
+                        Color(0xFF040507).copy(alpha = 0.98f),
                     )
                 ),
                 shape,
@@ -2017,19 +2596,19 @@ internal fun GlassSurface(
                 shape,
             )
         }
-        IsAmoled && liquidGlassEnabled -> Modifier.background(
+        UsePureBlack && liquidGlassEnabled -> Modifier.background(
             Brush.linearGradient(
                 colors = listOf(
-                    Color(0xFF2B3544).copy(alpha = opacity * 0.90f),
-                    Green.copy(alpha = 0.42f * tintFactor * opacity.coerceAtLeast(0.25f)),
-                    Color(0xFF12161E).copy(alpha = opacity * 0.95f),
+                    Color(0xFF14181F).copy(alpha = opacity * 0.90f),
+                    Green.copy(alpha = 0.14f * tintFactor * opacity.coerceAtLeast(0.25f)),
+                    Color(0xFF06080B).copy(alpha = opacity * 0.96f),
                 ),
                 start = Offset.Zero,
                 end = Offset(900f, 900f),
             ),
             shape,
         )
-        IsAmoled -> Modifier.background(Color(0xFF0A0A0A), shape)
+        UsePureBlack -> Modifier.background(Color(0xFF050505), shape)
         IsDarkAppearance && liquidGlassEnabled -> Modifier.background(
             Brush.linearGradient(
                 colors = listOf(
@@ -2104,84 +2683,83 @@ internal fun GlassSurface(
 
     val isDark = IsDarkAppearance
     val glassSheenModifier = if (liquidGlassEnabled && (reflectionFactor > 0.02f || edgeBrightnessFactor > 0.02f || depthRatio > 0.05f)) {
-        Modifier.drawBehind {
-            if (reflectionFactor > 0.02f) {
-                if (isModal) {
-                    // Subtle top frost glint on popups so body text stays sharp
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = (if (isDark) 0.10f else 0.35f) * reflectionFactor),
-                                Color.Transparent,
-                            ),
-                            startY = 0f,
-                            endY = size.height * 0.22f,
-                        )
-                    )
-                } else {
-                    // Soft top vertical gloss + diagonal liquid glass streak
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = (if (isDark) 0.34f else 0.68f) * reflectionFactor),
-                                Color.White.copy(alpha = (if (isDark) 0.10f else 0.22f) * reflectionFactor),
-                                Color.Transparent,
-                            ),
-                            start = Offset.Zero,
-                            end = Offset(size.width * 0.72f, size.height * 0.85f),
-                        )
-                    )
-                    // Specular hotspot: the wet-lens highlight near the top-left edge
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = (if (isDark) 0.20f else 0.50f) * reflectionFactor),
-                                Color.Transparent,
-                            ),
-                            center = Offset(size.width * 0.24f, size.height * 0.04f),
-                            radius = size.minDimension * 0.85f,
-                        )
-                    )
-                    // Inner base thickness: real glass darkens as it gets thicker
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                Color.Black.copy(alpha = (if (isDark) 0.30f else 0.12f) * depthRatio.coerceAtLeast(0.15f)),
-                            ),
-                            startY = size.height * 0.55f,
-                            endY = size.height,
-                        )
+        Modifier.drawWithCache {
+            val modalGlint = if (reflectionFactor > 0.02f && isModal) {
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = (if (isDark) 0.10f else 0.35f) * reflectionFactor),
+                        Color.Transparent,
+                    ),
+                    startY = 0f,
+                    endY = size.height * 0.22f,
+                )
+            } else null
+            val cardStreak = if (reflectionFactor > 0.02f && !isModal) {
+                Brush.linearGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = (if (isDark) 0.34f else 0.68f) * reflectionFactor),
+                        Color.White.copy(alpha = (if (isDark) 0.10f else 0.22f) * reflectionFactor),
+                        Color.Transparent,
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width * 0.72f, size.height * 0.85f),
+                )
+            } else null
+            val cardSpot = if (reflectionFactor > 0.02f && !isModal) {
+                Brush.radialGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = (if (isDark) 0.20f else 0.50f) * reflectionFactor),
+                        Color.Transparent,
+                    ),
+                    center = Offset(size.width * 0.24f, size.height * 0.04f),
+                    radius = size.minDimension * 0.85f,
+                )
+            } else null
+            val cardBase = if (reflectionFactor > 0.02f && !isModal) {
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        Color.Black.copy(alpha = (if (isDark) 0.30f else 0.12f) * depthRatio.coerceAtLeast(0.15f)),
+                    ),
+                    startY = size.height * 0.55f,
+                    endY = size.height,
+                )
+            } else null
+            val rimWidth = size.width * 0.86f
+            val rimStart = (size.width - rimWidth) * 0.5f
+            val edgeBrush = if (edgeBrightnessFactor > 0.02f) {
+                Brush.horizontalGradient(
+                    listOf(
+                        Color.Transparent,
+                        Color.White.copy(alpha = (if (isDark) 0.90f else 1.0f) * edgeBrightnessFactor),
+                        Color.Transparent,
+                    ),
+                    startX = rimStart,
+                    endX = rimStart + rimWidth,
+                )
+            } else null
+            onDrawBehind {
+                if (modalGlint != null) drawRect(brush = modalGlint)
+                if (cardStreak != null) drawRect(brush = cardStreak)
+                if (cardSpot != null) drawRect(brush = cardSpot)
+                if (cardBase != null) drawRect(brush = cardBase)
+                if (!isModal && depthRatio > 0.05f) {
+                    val rimY = size.height - 1.5.dp.toPx()
+                    drawLine(
+                        color = Color.Black.copy(alpha = 0.38f * depthRatio),
+                        start = Offset(size.width * 0.06f, rimY),
+                        end = Offset(size.width * 0.94f, rimY),
+                        strokeWidth = 2.dp.toPx(),
                     )
                 }
-            }
-            if (!isModal && depthRatio > 0.05f) {
-                // Subtle bottom inner thickness rim so depth reads clearly on black AMOLED
-                val rimY = size.height - 1.5.dp.toPx()
-                drawLine(
-                    color = Color.Black.copy(alpha = 0.38f * depthRatio),
-                    start = Offset(size.width * 0.06f, rimY),
-                    end = Offset(size.width * 0.94f, rimY),
-                    strokeWidth = 2.dp.toPx(),
-                )
-            }
-            if (edgeBrightnessFactor > 0.02f) {
-                val rimWidth = size.width * 0.86f
-                val rimStart = (size.width - rimWidth) * 0.5f
-                drawLine(
-                    brush = Brush.horizontalGradient(
-                        listOf(
-                            Color.Transparent,
-                            Color.White.copy(alpha = (if (isDark) 0.90f else 1.0f) * edgeBrightnessFactor),
-                            Color.Transparent,
-                        ),
-                        startX = rimStart,
-                        endX = rimStart + rimWidth,
-                    ),
-                    start = Offset(rimStart, 1.dp.toPx() * 0.75f),
-                    end = Offset(rimStart + rimWidth, 1.dp.toPx() * 0.75f),
-                    strokeWidth = 1.5.dp.toPx(),
-                )
+                if (edgeBrush != null) {
+                    drawLine(
+                        brush = edgeBrush,
+                        start = Offset(rimStart, 1.dp.toPx() * 0.75f),
+                        end = Offset(rimStart + rimWidth, 1.dp.toPx() * 0.75f),
+                        strokeWidth = 1.5.dp.toPx(),
+                    )
+                }
             }
         }
     } else Modifier
@@ -2203,12 +2781,12 @@ internal fun GlassDropdownMenu(
         containerColor = Color.Transparent,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
-        shape = RoundedCornerShape(20.dp),
+        shape = AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp),
     ) {
         GlassSurface(
             sky = Unit,
             modifier = Modifier.widthIn(min = 190.dp, max = 280.dp),
-            shape = RoundedCornerShape(20.dp),
+            shape = AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp),
             surfaceColor = ModalBackground,
         ) {
             Column(Modifier.padding(vertical = 6.dp, horizontal = 6.dp), content = content)
@@ -2228,7 +2806,7 @@ internal fun GlassDropdownItem(
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(13.dp))
+            .clip(AppRoundedCornerShape(13.dp))
             .background(rowBg)
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -2252,12 +2830,12 @@ internal fun GlassDropdownItem(
             Box(
                 Modifier
                     .size(17.dp)
-                    .clip(RoundedCornerShape(5.dp))
+                    .clip(AppRoundedCornerShape(5.dp))
                     .background(if (selected) Green else Color.Transparent)
                     .border(
                         width = 1.25.dp,
                         color = if (selected) Green else Muted.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(5.dp),
+                        shape = AppRoundedCornerShape(5.dp),
                     ),
                 contentAlignment = Alignment.Center,
             ) {
@@ -2284,14 +2862,33 @@ internal fun GlassAction(text: String, description: String, sky: Unit, onClick: 
     }
 }
 
-private val CircleShapeAsRounded = RoundedCornerShape(50)
+@Composable
+internal fun GlassIconAction(
+    description: String,
+    sky: Unit,
+    onClick: () -> Unit,
+    glyph: @Composable () -> Unit,
+) {
+    GlassSurface(
+        sky,
+        Modifier
+            .size(42.dp)
+            .semantics { contentDescription = description }
+            .jellyBounce(scaleDown = 0.90f, onClick = onClick),
+        CircleShapeAsRounded,
+    ) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { glyph() }
+    }
+}
+
+private val CircleShapeAsRounded = ComposeRoundedCornerShape(50)
 
 @Composable
 internal fun ToolChip(
     label: String,
     sky: Unit,
     height: Dp = 36.dp,
-    shape: RoundedCornerShape = RoundedCornerShape(14.dp),
+    shape: RoundedCornerShape = AppRoundedCornerShape(14.dp),
     onClick: () -> Unit,
 ) {
     GlassSurface(sky, Modifier.height(height).jellyBounce(scaleDown = 0.94f, onClick = onClick), shape) {
@@ -2303,7 +2900,7 @@ internal fun ToolChip(
 
 @Composable
 private fun RowScope.SelectionAction(label: String, sky: Unit, enabled: Boolean = true, onClick: () -> Unit) {
-    GlassSurface(sky, Modifier.weight(1f).jellyBounce(scaleDown = 0.92f, onClick = if (enabled) onClick else null), RoundedCornerShape(14.dp)) {
+    GlassSurface(sky, Modifier.weight(1f).jellyBounce(scaleDown = 0.92f, onClick = if (enabled) onClick else null), AppRoundedCornerShape(14.dp)) {
         Box(Modifier.fillMaxWidth().padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
             Text(label, color = if (enabled) Green else Muted.copy(alpha = .5f), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
         }
@@ -2368,6 +2965,7 @@ internal fun AppIconShell(
 @Composable
 private fun AppCard(
     app: ManagedApp,
+    usageDisplay: UsageDisplay,
     duplicateCount: Int,
     neverUsed: Boolean,
     selected: Boolean,
@@ -2377,39 +2975,43 @@ private fun AppCard(
     onInfo: () -> Unit,
     onSelect: () -> Unit,
 ) {
-    GlassSurface(sky, Modifier.fillMaxWidth().jellyBounce(scaleDown = 0.96f, onClick = onClick), RoundedCornerShape(21.dp)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+    GlassSurface(sky, Modifier.fillMaxWidth().jellyBounce(scaleDown = 0.96f, onClick = onClick), AppRoundedCornerShape(18.dp), elevation = 0.dp) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             if (selectionMode) {
                 Checkbox(checked = selected, onCheckedChange = { onSelect() }, modifier = Modifier.size(38.dp))
                 Spacer(Modifier.width(5.dp))
             }
             val pillFill = if (IsDarkAppearance) Color.White.copy(alpha = 0.13f) else Color.White.copy(alpha = 0.58f)
             val pillRim = if (IsDarkAppearance) Color.White.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.85f)
-            AppIconShell(app.icon, app.label, size = 46.dp)
-            Spacer(Modifier.width(11.dp))
+            AppIconShell(app.icon, app.label, size = 40.dp)
+            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(app.label, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    Text(app.label, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    Spacer(Modifier.width(5.dp))
+                    TinyBadge(app.profileLabel)
+                    Spacer(Modifier.width(4.dp))
+                    TinyBadge(if (app.isSystem) "System" else "User")
                     if (duplicateCount > 1) {
                         Spacer(Modifier.width(6.dp))
                         Text("×$duplicateCount", color = Green, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.background(pillFill, CircleShape).border(0.5.dp, pillRim, CircleShape).padding(horizontal = 6.dp, vertical = 3.dp))
                     }
                 }
-                Text(app.packageName, color = Muted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(4.dp))
+                if (usageDisplay == UsageDisplay.OFF) {
+                    Text("Total storage · ${formatBytes(app.storage.total)}", color = Green, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 val storageLine = if (app.storage.total != null) {
-                    "${formatBytes(app.storage.total)}  ·  A ${formatBytes(app.storage.app)}  D ${formatBytes(app.storage.data)}  C ${formatBytes(app.storage.cache)}"
-                } else "Storage unavailable"
+                    "App ${formatBytes(app.storage.app)} · Data ${formatBytes(app.storage.data)} · Cache ${formatBytes(app.storage.cache)}"
+                } else "${app.profileLabel} · Storage unavailable"
                 Text(storageLine, color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    TinyBadge(app.profileLabel)
-                    TinyBadge(if (app.isSystem) "System" else "User")
-                    if (neverUsed) TinyBadge("No recorded use")
+                if (usageDisplay != UsageDisplay.OFF) {
+                    usageDisplayText(app, usageDisplay)?.let { Text(it, color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
             }
             if (!selectionMode) {
-                Box(Modifier.size(38.dp).clip(CircleShape).jellyBounce(scaleDown = 0.88f, onClick = onInfo).background(pillFill).border(0.75.dp, pillRim, CircleShape), contentAlignment = Alignment.Center) {
-                    Text("ⓘ", color = Green, fontSize = 19.sp)
+                Box(Modifier.size(36.dp).clip(CircleShape).jellyBounce(scaleDown = 0.88f, onClick = onInfo).background(pillFill).border(0.75.dp, pillRim, CircleShape), contentAlignment = Alignment.Center) {
+                    Text("ⓘ", color = Green, fontSize = 18.sp)
                 }
             }
         }
@@ -2420,23 +3022,25 @@ private fun AppCard(
 internal fun TinyBadge(text: String) {
     val badgeFill = if (IsDarkAppearance) Color.White.copy(alpha = 0.11f) else Color.White.copy(alpha = 0.50f)
     val badgeRim = if (IsDarkAppearance) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.80f)
-    Text(text, Modifier.padding(top = 3.dp).background(badgeFill, RoundedCornerShape(7.dp)).border(0.5.dp, badgeRim, RoundedCornerShape(7.dp)).padding(horizontal = 5.dp, vertical = 2.dp), color = Muted, fontSize = 8.sp, maxLines = 1)
+    Text(text, Modifier.padding(top = 3.dp).background(badgeFill, AppRoundedCornerShape(7.dp)).border(0.5.dp, badgeRim, AppRoundedCornerShape(7.dp)).padding(horizontal = 5.dp, vertical = 2.dp), color = Muted, fontSize = 8.sp, maxLines = 1)
 }
 
 @Composable
 internal fun FilterSortDialog(
     sort: AppSort,
     filter: AppFilter,
+    usageDisplay: UsageDisplay,
     usageAccess: Boolean,
     sky: Unit,
     onSortSelected: (AppSort) -> Unit,
     onFilterSelected: (AppFilter) -> Unit,
+    onUsageDisplaySelected: (UsageDisplay) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         ApplyDialogDim()
-        GlassSurface(sky, Modifier.fillMaxWidth(.94f).heightIn(max = 760.dp), RoundedCornerShape(26.dp), surfaceColor = ModalBackground) {
+        GlassSurface(sky, Modifier.fillMaxWidth(.94f).heightIn(max = 760.dp), AppRoundedCornerShape(26.dp), surfaceColor = ModalBackground) {
             Column(Modifier.padding(18.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Filter & Sort", Modifier.weight(1f), color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
@@ -2450,9 +3054,9 @@ internal fun FilterSortDialog(
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(AppRoundedCornerShape(18.dp))
                             .background(ModalInsetFill)
-                            .border(0.75.dp, ModalInsetBorder, RoundedCornerShape(18.dp))
+                            .border(0.75.dp, ModalInsetBorder, AppRoundedCornerShape(18.dp))
                             .padding(vertical = 8.dp, horizontal = 6.dp),
                     ) {
                         Text(
@@ -2472,9 +3076,9 @@ internal fun FilterSortDialog(
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(AppRoundedCornerShape(18.dp))
                             .background(ModalInsetFill)
-                            .border(0.75.dp, ModalInsetBorder, RoundedCornerShape(18.dp))
+                            .border(0.75.dp, ModalInsetBorder, AppRoundedCornerShape(18.dp))
                             .padding(vertical = 8.dp, horizontal = 6.dp),
                     ) {
                         Text(
@@ -2490,6 +3094,15 @@ internal fun FilterSortDialog(
                             GlassDropdownItem(label = label, selected = filter == option) {
                                 onFilterSelected(option)
                             }
+                        }
+                    }
+                    Column(
+                        Modifier.fillMaxWidth().clip(AppRoundedCornerShape(18.dp)).background(ModalInsetFill)
+                            .border(0.75.dp, ModalInsetBorder, AppRoundedCornerShape(18.dp)).padding(vertical = 8.dp, horizontal = 6.dp),
+                    ) {
+                        Text("USAGE TIME · DISPLAY ONLY", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), color = Green, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+                        UsageDisplay.entries.forEach { option ->
+                            GlassDropdownItem(label = option.title, selected = usageDisplay == option) { onUsageDisplaySelected(option) }
                         }
                     }
                 }
@@ -2513,10 +3126,12 @@ private fun AppDetailsDialog(
     onSaveSourceUrl: (String) -> Unit,
     onDismiss: () -> Unit,
     onInfo: () -> Unit,
-    onCopy: () -> Unit,
     onShare: () -> Unit,
     onStore: () -> Unit,
     onShareApk: () -> Unit,
+    onClearCache: () -> Unit,
+    onClearStorage: () -> Unit,
+    onUninstall: () -> Unit,
     onCompareCopies: (() -> Unit)?,
     vtReport: VtScanReport?,
     vtScanning: Boolean,
@@ -2529,13 +3144,16 @@ private fun AppDetailsDialog(
     var purposeInput by remember(app.key, currentPurpose) { mutableStateOf(currentPurpose.orEmpty()) }
     var sourceUrlInput by remember(app.key, currentSourceUrl) { mutableStateOf(currentSourceUrl.orEmpty()) }
     var sourceError by remember(app.key) { mutableStateOf<String?>(null) }
+    var usageMenu by remember(app.key) { mutableStateOf(false) }
+    var usageChoice by remember(app.key) { mutableStateOf(UsageDisplay.TOTAL) }
+    val actionShape = AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp)
     val previewSource = remember(sourceUrlInput) {
         if (sourceUrlInput.isBlank()) null else parseAndNormalizeSourceUrl(sourceUrlInput)
     }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         ApplyDialogDim()
-        GlassSurface(sky, Modifier.fillMaxWidth(.94f).heightIn(max = 760.dp), RoundedCornerShape(28.dp), surfaceColor = ModalBackground) {
+        GlassSurface(sky, Modifier.fillMaxWidth(.94f).heightIn(max = 760.dp), AppRoundedCornerShape(28.dp), surfaceColor = ModalBackground) {
             Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     AppIconShell(app.icon, app.label, size = 46.dp)
@@ -2548,19 +3166,123 @@ private fun AppDetailsDialog(
                 }
                 Spacer(Modifier.height(13.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    OutlinedButton(onClick = onInfo, modifier = Modifier.weight(1f)) { Text("Android info", fontSize = 11.sp) }
-                    OutlinedButton(onClick = onCopy, modifier = Modifier.weight(1f)) { Text("Copy package", fontSize = 11.sp) }
+                    InfoActionCapsule("Android info", sky, actionShape, Modifier.weight(1f), onInfo)
+                    InfoActionCapsule("Share details", sky, actionShape, Modifier.weight(1f), onShare)
                 }
-                Spacer(Modifier.height(5.dp))
+                Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    OutlinedButton(onClick = onShare, modifier = Modifier.weight(1f)) { Text("Share details", fontSize = 11.sp) }
-                    OutlinedButton(onClick = onStore, modifier = Modifier.weight(1f)) { Text("Open app source", fontSize = 11.sp) }
+                    InfoActionCapsule("Open app source", sky, actionShape, Modifier.weight(1f), onStore)
+                    InfoActionCapsule("Share APK", sky, actionShape, Modifier.weight(1f), onShareApk)
                 }
-                Spacer(Modifier.height(5.dp))
+                Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    OutlinedButton(onClick = onShareApk, modifier = Modifier.weight(1f)) { Text("Share APK if accessible", fontSize = 11.sp) }
-                    if (onCompareCopies != null) OutlinedButton(onClick = onCompareCopies, modifier = Modifier.weight(1f)) { Text("Compare copies", fontSize = 11.sp) }
+                    InfoActionCapsule("Clear Cache", sky, actionShape, Modifier.weight(1f), onClearCache)
+                    InfoActionCapsule("Clear Storage", sky, actionShape, Modifier.weight(1f), onClearStorage)
                 }
+                Spacer(Modifier.height(6.dp))
+                InfoActionCapsule("Uninstall", sky, actionShape, Modifier.fillMaxWidth(), onUninstall)
+                Spacer(Modifier.height(8.dp))
+                val usageMillis = when (usageChoice) {
+                    UsageDisplay.LAST_24_HOURS -> app.last24Millis
+                    UsageDisplay.LAST_7_DAYS -> app.last7DaysMillis
+                    UsageDisplay.TOTAL -> app.foregroundMillis
+                    UsageDisplay.OFF -> null
+                }
+                val usedDays = when (usageChoice) {
+                    UsageDisplay.LAST_24_HOURS -> app.last24Millis?.let { if (it >= 60_000L) 1 else 0 }
+                    UsageDisplay.LAST_7_DAYS -> app.dailyUsageMillis?.count { it >= 60_000L }
+                    UsageDisplay.TOTAL -> app.usedDays
+                    UsageDisplay.OFF -> null
+                }
+                val usageSubtitle = when (usageChoice) {
+                    UsageDisplay.LAST_24_HOURS -> "Last 24 hours"
+                    UsageDisplay.LAST_7_DAYS -> "Daily totals · 7 days"
+                    UsageDisplay.TOTAL -> "Total · available history"
+                    UsageDisplay.OFF -> "Usage unavailable"
+                }
+                Box {
+                    GlassSurface(sky, Modifier.fillMaxWidth(), AppRoundedCornerShape(18.dp), surfaceColor = ModalBackground) {
+                        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("USAGE TIME", color = Green, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(usageSubtitle, color = Muted, fontSize = 11.sp)
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    GlassSurface(
+                                        sky,
+                                        Modifier.width(104.dp).height(36.dp).jellyBounce(onClick = { usageMenu = !usageMenu }),
+                                        AppRoundedCornerShape(18.dp),
+                                        surfaceColor = ModalInsetFill,
+                                    ) {
+                                        Box(Modifier.fillMaxSize().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    when (usageChoice) {
+                                                        UsageDisplay.LAST_24_HOURS -> "24 hours"
+                                                        UsageDisplay.LAST_7_DAYS -> "7 days"
+                                                        UsageDisplay.TOTAL -> "Total"
+                                                        UsageDisplay.OFF -> "Off"
+                                                    },
+                                                    color = Green,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                                Text("  ▾", color = Green, fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
+                                    if (usageMenu) {
+                                        Spacer(Modifier.height(5.dp))
+                                        GlassSurface(sky, Modifier.width(150.dp), AppRoundedCornerShape(14.dp), surfaceColor = ModalInsetFill) {
+                                            Column(Modifier.padding(vertical = 4.dp)) {
+                                                UsageDisplay.entries.filter { it != UsageDisplay.OFF }.forEach { mode ->
+                                                    GlassDropdownItem(mode.title, usageChoice == mode) {
+                                                        usageChoice = mode
+                                                        usageMenu = false
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("${if (usageChoice == UsageDisplay.LAST_7_DAYS) "7-DAY USE" else if (usageChoice == UsageDisplay.LAST_24_HOURS) "24-HOUR USE" else "TOTAL USE"}", color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.7.sp)
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(usageMillis?.let(::formatDuration) ?: "Unavailable", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(if (usageChoice == UsageDisplay.TOTAL) "DAYS USED" else "ACTIVE DAYS", color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.7.sp)
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(usedDays?.let { "$it ${if (it == 1) "day" else "days"}" } ?: "Unavailable", color = Green, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            if (usageChoice == UsageDisplay.LAST_7_DAYS && app.dailyUsageMillis != null) {
+                                Spacer(Modifier.height(12.dp))
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    val today = java.time.LocalDate.now()
+                                    app.dailyUsageMillis.forEachIndexed { index, millis ->
+                                        val date = today.minusDays((6 - index).toLong())
+                                        Column(
+                                            Modifier.weight(1f).clip(actionShape).background(ModalInsetFill).border(.5.dp, ModalInsetBorder, actionShape).padding(vertical = 5.dp, horizontal = 1.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            Text(date.dayOfWeek.name.take(3), color = Muted, fontSize = 8.sp)
+                                            Text(formatDuration(millis), color = Ink, fontSize = 8.sp, maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Text("A day counts with at least one minute of use; Android controls history retention.", color = Muted, fontSize = 9.sp, lineHeight = 13.sp)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
                 DetailGroup("PURPOSE & SOURCE URL") {
                     DetailLine("Current purpose", currentPurpose ?: "Uncategorized")
                     Row(
@@ -2572,9 +3294,9 @@ private fun AppDetailsDialog(
                             Modifier
                                 .weight(1f)
                                 .height(38.dp)
-                                .clip(RoundedCornerShape(11.dp))
+                                .clip(actionShape)
                                 .background(ModalInsetFill)
-                                .border(0.75.dp, ModalInsetBorder, RoundedCornerShape(11.dp))
+                                .border(0.75.dp, ModalInsetBorder, actionShape)
                                 .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.CenterStart,
                         ) {
@@ -2622,12 +3344,12 @@ private fun AppDetailsDialog(
                             val selected = currentPurpose?.equals(label, ignoreCase = true) == true
                             Box(
                                 Modifier
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(actionShape)
                                     .background(if (selected) Green.copy(alpha = 0.20f) else ModalInsetFill)
                                     .border(
                                         0.75.dp,
                                         if (selected) Green else ModalInsetBorder,
-                                        RoundedCornerShape(10.dp),
+                                        actionShape,
                                     )
                                     .clickable {
                                         purposeInput = label
@@ -2658,9 +3380,9 @@ private fun AppDetailsDialog(
                             Modifier
                                 .weight(1f)
                                 .height(38.dp)
-                                .clip(RoundedCornerShape(11.dp))
+                                .clip(actionShape)
                                 .background(ModalInsetFill)
-                                .border(0.75.dp, if (sourceError != null) Color(0xFFE57373) else ModalInsetBorder, RoundedCornerShape(11.dp))
+                                .border(0.75.dp, if (sourceError != null) Color(0xFFE57373) else ModalInsetBorder, actionShape)
                                 .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.CenterStart,
                         ) {
@@ -2720,6 +3442,23 @@ private fun AppDetailsDialog(
                         Text(err, color = Color(0xFFE57373), fontSize = 10.sp, modifier = Modifier.padding(top = 3.dp))
                     }
                 }
+                GlassSurface(sky, Modifier.fillMaxWidth(), AppRoundedCornerShape(18.dp), surfaceColor = ModalBackground) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                        DetailGroup("PROFILE & STORAGE") {
+                            DetailLine("Profile", app.profileLabel)
+                            DetailLine("Installation", "Installed in ${app.profileLabel}")
+                            if (duplicateCount > 1) {
+                                DetailLine("Matching package", "Installed in $duplicateCount profiles")
+                                otherCopies.forEach { copy -> DetailLine("Other copy · ${copy.profileLabel}", copy.storage.total?.let(::formatBytes) ?: "Storage unavailable") }
+                            }
+                            DetailLine("App size", app.storage.app?.let(::formatBytes) ?: "Unavailable")
+                            DetailLine("User data", app.storage.data?.let(::formatBytes) ?: "Unavailable")
+                            DetailLine("Cache", app.storage.cache?.let(::formatBytes) ?: "Unavailable")
+                            DetailLine("Total used", app.storage.total?.let(::formatBytes) ?: "Unavailable")
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 VtAppDetailsSection(
                     app = app,
                     report = vtReport,
@@ -2729,19 +3468,10 @@ private fun AppDetailsDialog(
                     onUploadConfirm = onUploadVirusTotalApk,
                     onOpenSettings = onOpenVtSettings,
                 )
-                DetailGroup("PROFILE & STORAGE") {
-                    DetailLine("Profile", app.profileLabel)
-                    DetailLine("Installation", "Installed in ${app.profileLabel}")
-                    if (duplicateCount > 1) {
-                        DetailLine("Matching package", "Installed in $duplicateCount profiles")
-                        otherCopies.forEach { copy -> DetailLine("Other copy · ${copy.profileLabel}", copy.storage.total?.let(::formatBytes) ?: "Storage unavailable") }
-                    }
-                    DetailLine("App size", app.storage.app?.let(::formatBytes) ?: "Unavailable")
-                    DetailLine("User data", app.storage.data?.let(::formatBytes) ?: "Unavailable")
-                    DetailLine("Cache", app.storage.cache?.let(::formatBytes) ?: "Unavailable")
-                    DetailLine("Total used", app.storage.total?.let(::formatBytes) ?: "Unavailable")
-                }
-                DetailGroup("APP INFORMATION") {
+                Spacer(Modifier.height(8.dp))
+                GlassSurface(sky, Modifier.fillMaxWidth(), AppRoundedCornerShape(18.dp), surfaceColor = ModalBackground) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                        DetailGroup("APP INFORMATION") {
                     DetailLine("Version", app.versionName ?: unavailableForProfile(app))
                     DetailLine("Version code", app.versionCode?.toString() ?: unavailableForProfile(app))
                     DetailLine("Installed", app.installedAt?.let(::formatDate) ?: unavailableForProfile(app))
@@ -2754,6 +3484,8 @@ private fun AppDetailsDialog(
                         DetailLine("Last used", app.lastUsedAt?.let(::formatDate) ?: "Never used in available history")
                         DetailLine("Usage time · available history", formatDuration(app.foregroundMillis))
                     } else DetailLine("Usage", "Enable Usage access for activity data")
+                        }
+                    }
                 }
                 DetailGroup("PERMISSIONS") {
                     val permissions = app.permissions
@@ -2783,6 +3515,45 @@ internal fun DetailGroup(title: String, content: @Composable ColumnScope.() -> U
 }
 
 @Composable
+internal fun InfoActionCapsule(
+    label: String,
+    sky: Unit,
+    shape: RoundedCornerShape,
+    modifier: Modifier,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+) {
+    val actionModifier = modifier.height(40.dp).then(
+        if (enabled) Modifier.jellyBounce(scaleDown = 0.96f, onClick = onClick) else Modifier,
+    )
+    GlassSurface(sky, actionModifier, shape) {
+        Box(Modifier.fillMaxSize().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+            Text(label, color = if (enabled) Ink else Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+internal fun GlassButtonCapsule(
+    label: String,
+    sky: Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    textColor: Color = Ink,
+    onClick: () -> Unit,
+) {
+    GlassSurface(
+        sky,
+        modifier.height(40.dp).jellyBounce(scaleDown = 0.96f, onClick = if (enabled) onClick else null),
+        AppRoundedCornerShape(AppSettings.infoCornerRadius.intValue.dp),
+    ) {
+        Box(Modifier.fillMaxHeight().align(Alignment.Center).padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+            Text(label, color = if (enabled) textColor else Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
 internal fun DetailLine(label: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.Top) {
         Text(label, Modifier.weight(.85f), color = Muted, fontSize = 11.sp)
@@ -2800,7 +3571,7 @@ private fun BatchReviewDialog(
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         ApplyDialogDim()
-        GlassSurface(sky, Modifier.fillMaxWidth(.94f).heightIn(max = 700.dp), RoundedCornerShape(26.dp), surfaceColor = ModalBackground) {
+        GlassSurface(sky, Modifier.fillMaxWidth(.94f).heightIn(max = 700.dp), AppRoundedCornerShape(26.dp), surfaceColor = ModalBackground) {
             Column(Modifier.padding(18.dp)) {
                 Text("Selected apps · ${apps.size}", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text("Open Android’s app-info page for each selected app.", color = Muted, fontSize = 11.sp)
@@ -2810,9 +3581,9 @@ private fun BatchReviewDialog(
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(AppRoundedCornerShape(14.dp))
                                 .background(ModalInsetFill)
-                                .border(0.75.dp, ModalInsetBorder, RoundedCornerShape(14.dp))
+                                .border(0.75.dp, ModalInsetBorder, AppRoundedCornerShape(14.dp))
                                 .padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -2835,7 +3606,7 @@ private fun BatchReviewDialog(
 private fun CompareDialog(left: ManagedApp, right: ManagedApp, sky: Unit, onDismiss: () -> Unit) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         ApplyDialogDim()
-        GlassSurface(sky, Modifier.fillMaxWidth(.96f).heightIn(max = 720.dp), RoundedCornerShape(27.dp), surfaceColor = ModalBackground) {
+        GlassSurface(sky, Modifier.fillMaxWidth(.96f).heightIn(max = 720.dp), AppRoundedCornerShape(27.dp), surfaceColor = ModalBackground) {
             Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -2879,9 +3650,9 @@ private fun CompareDialog(left: ManagedApp, right: ManagedApp, sky: Unit, onDism
 private fun CompareHeader(app: ManagedApp, modifier: Modifier = Modifier) {
     Column(
         modifier
-            .clip(RoundedCornerShape(16.dp))
+            .clip(AppRoundedCornerShape(16.dp))
             .background(ModalInsetFill)
-            .border(0.75.dp, ModalInsetBorder, RoundedCornerShape(16.dp))
+            .border(0.75.dp, ModalInsetBorder, AppRoundedCornerShape(16.dp))
             .padding(10.dp),
     ) {
         Text(app.label, color = Ink, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2894,9 +3665,9 @@ private fun CompareValue(value: String, modifier: Modifier = Modifier) {
     Text(
         value,
         modifier
-            .clip(RoundedCornerShape(11.dp))
+            .clip(AppRoundedCornerShape(11.dp))
             .background(ModalInsetFill)
-            .border(0.5.dp, ModalInsetBorder, RoundedCornerShape(11.dp))
+            .border(0.5.dp, ModalInsetBorder, AppRoundedCornerShape(11.dp))
             .padding(8.dp),
         color = Ink,
         fontSize = 10.sp,
